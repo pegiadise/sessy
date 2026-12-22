@@ -1,6 +1,7 @@
-//! sessy's folder in the user's cache directory, and writing files there.
-//! The cache holds what the transcripts say, so like them it's readable
-//! only by its owner.
+//! sessy's folders, and writing files there: the cache, which can be made
+//! again, and the state folder for what can't (pins, deleted sessions). Both
+//! hold what the transcripts say, so like them they're readable only by
+//! their owner.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -15,9 +16,21 @@ pub fn cache_dir() -> PathBuf {
     dir
 }
 
+/// `~/.local/state/sessy` on Linux, `~/Library/Application Support/sessy` on
+/// macOS, `%LOCALAPPDATA%\sessy` on Windows; created when missing. Unlike the
+/// cache folder, cleanup tools leave it alone.
+pub fn state_dir() -> PathBuf {
+    let Some(base) = dirs::state_dir().or_else(dirs::data_local_dir) else {
+        return cache_dir();
+    };
+    let dir = base.join("sessy");
+    create_private_dir(&dir);
+    dir
+}
+
 /// Create `dir` for its owner only; one made by an earlier version, open to
 /// others, is closed to them.
-fn create_private_dir(dir: &Path) {
+pub fn create_private_dir(dir: &Path) {
     let _ = fs::create_dir_all(dir);
     #[cfg(unix)]
     {
@@ -41,8 +54,12 @@ pub fn private_file() -> OpenOptions {
 }
 
 /// Write `path` in one step: a temp file, on disk before it's renamed, so a
-/// crash or another instance never leaves half a file.
+/// crash or another instance never leaves half a file. Where `path` is a
+/// link (pins kept with someone's dotfiles), the file it points to is written.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if linked { fs::canonicalize(path).ok() } else { None };
+    let path = target.as_deref().unwrap_or(path);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);

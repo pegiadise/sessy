@@ -6,22 +6,53 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// How `copy` went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copied {
+    /// It's on the clipboard.
+    Done,
+    /// The terminal was asked to put it there. It doesn't say whether it did
+    /// (some don't, or only when told to in their settings).
+    Asked,
+}
+
 /// Put `text` on the system clipboard.
-pub fn copy(text: &str) -> Result<(), String> {
+pub fn copy(text: &str) -> Result<Copied, String> {
     let remote = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
     // Over SSH the host's clipboard tools copy to the wrong machine.
-    if remote && osc52(text).is_ok() {
-        return Ok(());
+    if remote && ask_terminal(text).is_ok() {
+        return Ok(Copied::Asked);
     }
     for (program, args) in clipboard_tools() {
         if pipe_to(program, args, text).is_ok() {
-            return Ok(());
+            return Ok(Copied::Done);
         }
     }
     if copypasta_copy(text).is_ok() {
+        return Ok(Copied::Done);
+    }
+    ask_terminal(text)
+        .map(|()| Copied::Asked)
+        .map_err(|e| format!("no clipboard available: {}", e))
+}
+
+/// Have the terminal set its clipboard. tmux passes a program's own request
+/// on only when set up to, but does it itself when asked (`-w`, tmux 3.2).
+fn ask_terminal(text: &str) -> std::io::Result<()> {
+    if std::env::var_os("TMUX").is_some() && pipe_to("tmux", &["load-buffer", "-w", "-"], text).is_ok() {
         return Ok(());
     }
-    osc52(text).map_err(|e| format!("no clipboard available: {}", e))
+    osc52(text)
+}
+
+/// `program`, reading and writing UTF-8: without a locale set (a terminal
+/// opened by another program), pbcopy and pbpaste take text for Mac Roman.
+fn tool(program: &str) -> Command {
+    let mut command = Command::new(program);
+    if cfg!(target_os = "macos") {
+        command.env("LC_ALL", "en_US.UTF-8");
+    }
+    command
 }
 
 fn clipboard_tools() -> Vec<(&'static str, &'static [&'static str])> {
@@ -72,7 +103,7 @@ fn paste_tools() -> Vec<(&'static str, &'static [&'static str])> {
 }
 
 fn read_from(program: &str, args: &[&str]) -> std::io::Result<String> {
-    let out = Command::new(program)
+    let out = tool(program)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -91,7 +122,7 @@ fn copypasta_paste() -> Result<String, String> {
 }
 
 fn pipe_to(program: &str, args: &[&str], text: &str) -> std::io::Result<()> {
-    let mut child = Command::new(program)
+    let mut child = tool(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

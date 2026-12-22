@@ -8,8 +8,14 @@ use std::path::{Path, PathBuf};
 
 pub const KEEP_DAYS: u64 = 7;
 
-/// `<cache>/sessy/trash`.
+/// `trash` in sessy's state folder.
 pub fn trash_dir() -> PathBuf {
+    crate::cache_dir::state_dir().join("trash")
+}
+
+/// Where versions before 1.7.1 put deleted sessions. Those stay there until
+/// they're pruned.
+fn trash_dir_before_1_7_1() -> PathBuf {
     crate::cache_dir::cache_dir().join("trash")
 }
 
@@ -49,9 +55,83 @@ fn new_slot(root: &Path, session_id: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// Move a file or folder. To another disk it's copied, and only removed here
+/// once the copy is complete.
+pub fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copy_and_remove(from, to),
+        done => done,
+    }
+}
+
+fn copy_and_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let is_dir = fs::symlink_metadata(from)?.is_dir();
+    let remove = |path: &Path| match if is_dir { fs::remove_dir_all(path) } else { fs::remove_file(path) } {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    // Under a name of its own until it's complete: what's cleaned up after a
+    // failure is never someone else's copy.
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let n = COPIES.fetch_add(1, Ordering::Relaxed);
+    let copy = to.with_file_name(format!(".{}.{}-{}.tmp", name, std::process::id(), n));
+    if let Err(e) = copy_all(from, &copy).and_then(|()| fs::rename(&copy, to)) {
+        let _ = remove(&copy);
+        return Err(e);
+    }
+    // Should that fail there are two, of a folder maybe one and a half:
+    // better than none.
+    remove(from)
+}
+
+/// Copy a file or folder, dates included: sessions without timestamps are
+/// listed by them, and Claude Code's cleanup goes by them.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if meta.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(fs::read_link(from)?, to);
+    }
+    fs::copy(from, to)?;
+    // (Windows wants it open for writing, which a read-only file can't be.)
+    let copy = if cfg!(windows) { fs::OpenOptions::new().append(true).open(to) } else { fs::File::open(to) };
+    match copy {
+        Ok(copy) => {
+            if let Ok(modified) = meta.modified() {
+                let _ = copy.set_modified(modified);
+            }
+            copy.sync_all()
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Put `kept` back at `to`; of a folder that's there (again), what it lacks.
+/// Nothing there is replaced.
+fn put_back(kept: &Path, to: &Path) {
+    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if fs::symlink_metadata(to).is_err() {
+        let _ = move_path(kept, to);
+    } else if is_dir(kept) && is_dir(to) {
+        for entry in fs::read_dir(kept).into_iter().flatten().flatten() {
+            put_back(&entry.path(), &to.join(entry.file_name()));
+        }
+        let _ = fs::remove_dir(kept); // once it's empty
+    }
+}
+
 /// Move `transcript` (and its companion directory) into a fresh folder under
-/// `root`. Returns that folder. Nothing is removed on failure, so the caller
-/// can fall back to deleting (e.g. when the trash is on another disk).
+/// `root`. Returns that folder. Nothing is removed on failure.
 pub fn move_to_trash(
     transcript: &Path,
     root: &Path,
@@ -59,7 +139,7 @@ pub fn move_to_trash(
 ) -> std::io::Result<PathBuf> {
     let slot = new_slot(root, session_id)?;
     let name = transcript.file_name().unwrap_or_default();
-    if let Err(e) = fs::rename(transcript, slot.join(name)) {
+    if let Err(e) = move_path(transcript, &slot.join(name)) {
         let _ = fs::remove_dir(&slot);
         return Err(e);
     }
@@ -69,7 +149,7 @@ pub fn move_to_trash(
     {
         // If it won't move, it stays where it is (orphaned but intact)
         // rather than being deleted for good.
-        let _ = fs::rename(&companion, slot.join(dir_name));
+        let _ = move_path(&companion, &slot.join(dir_name));
     }
     Ok(slot)
 }
@@ -86,12 +166,12 @@ pub fn restore(slot: &Path, transcript: &Path) -> std::io::Result<()> {
     if let Some(parent) = transcript.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(slot.join(name), transcript)?;
+    move_path(&slot.join(name), transcript)?;
     let companion = companion_dir(transcript);
     if let Some(dir_name) = companion.file_name() {
         let kept = slot.join(dir_name);
-        if kept.is_dir() && !companion.exists() {
-            let _ = fs::rename(kept, &companion);
+        if kept.is_dir() {
+            put_back(&kept, &companion);
         }
     }
     // Only removes the folder when everything went back; anything left in
@@ -100,9 +180,15 @@ pub fn restore(slot: &Path, transcript: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Remove trash folders older than `KEEP_DAYS`.
-pub fn prune(root: &Path) {
-    prune_older_than(root, now_secs().saturating_sub(KEEP_DAYS * 86400));
+/// Remove what was deleted over `KEEP_DAYS` ago.
+pub fn prune() {
+    let cutoff = now_secs().saturating_sub(KEEP_DAYS * 86400);
+    prune_older_than(&trash_dir(), cutoff);
+    let before = trash_dir_before_1_7_1();
+    if before != trash_dir() {
+        prune_older_than(&before, cutoff);
+        let _ = fs::remove_dir(before); // once it's empty
+    }
 }
 
 fn prune_older_than(root: &Path, cutoff: u64) {
@@ -151,6 +237,74 @@ mod tests {
     }
 
     #[test]
+    fn moving_to_another_disk_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("abc");
+        fs::create_dir_all(from.join("subagents")).unwrap();
+        fs::write(from.join("subagents/x.jsonl"), "{}\n").unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        let file = fs::OpenOptions::new().append(true).open(from.join("subagents/x.jsonl")).unwrap();
+        file.set_modified(then).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", from.join("link")).unwrap();
+
+        let to = dir.path().join("copy");
+        copy_and_remove(&from, &to).unwrap();
+        assert!(!from.exists());
+        let moved = to.join("subagents/x.jsonl");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "{}\n");
+        let modified = fs::metadata(&moved).unwrap().modified().unwrap();
+        assert!(modified.duration_since(then).unwrap_or_default().as_secs() < 2, "its date too");
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(to.join("link")).unwrap(), Path::new("nowhere"));
+
+        // A folder that's there again gets back what it lacks.
+        fs::create_dir_all(from.join("subagents")).unwrap();
+        fs::write(from.join("subagents/new.jsonl"), "new\n").unwrap();
+        fs::write(from.join("notes"), "here\n").unwrap();
+        fs::write(to.join("notes"), "kept\n").unwrap();
+        put_back(&to, &from);
+        assert_eq!(fs::read_to_string(from.join("subagents/x.jsonl")).unwrap(), "{}\n");
+        assert_eq!(fs::read_to_string(from.join("subagents/new.jsonl")).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(from.join("notes")).unwrap(), "here\n", "never replaced");
+        assert_eq!(fs::read_to_string(to.join("notes")).unwrap(), "kept\n");
+
+        // Read-only files go too.
+        let read_only = dir.path().join("r.jsonl");
+        fs::write(&read_only, "one\n").unwrap();
+        let mut permissions = fs::metadata(&read_only).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&read_only, permissions).unwrap();
+        #[cfg(unix)]
+        {
+            copy_and_remove(&read_only, &dir.path().join("r2.jsonl")).unwrap();
+            assert!(!read_only.exists());
+        }
+
+        // When it can't be copied, what was there stays.
+        let (file, taken) = (dir.path().join("a.jsonl"), dir.path().join("no/such/folder"));
+        fs::write(&file, "one\n").unwrap();
+        assert!(copy_and_remove(&file, &taken).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn two_moving_the_same_file_at_once_dont_lose_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..100 {
+            let (from, to) = (dir.path().join(format!("{}.a", i)), dir.path().join(format!("{}.b", i)));
+            fs::write(&from, "one\n").unwrap();
+            std::thread::scope(|s| {
+                for _ in 0..2 {
+                    s.spawn(|| copy_and_remove(&from, &to));
+                }
+            });
+            assert_eq!(fs::read_to_string(&to).unwrap(), "one\n");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 100, "and leave nothing behind");
+    }
+
+    #[test]
     fn restore_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("abc.jsonl");
@@ -181,17 +335,22 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_a_companion_it_could_not_put_back() {
+    fn restore_puts_a_companion_back_without_replacing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("abc.jsonl");
         fs::write(&transcript, "{}\n").unwrap();
         fs::create_dir_all(dir.path().join("abc")).unwrap();
         fs::write(dir.path().join("abc/old.txt"), "old").unwrap();
         let slot = move_to_trash(&transcript, &dir.path().join("trash"), "abc").unwrap();
+        fs::write(slot.join("abc/both.txt"), "before").unwrap();
         // Something recreated the companion dir meanwhile.
         fs::create_dir_all(dir.path().join("abc")).unwrap();
+        fs::write(dir.path().join("abc/both.txt"), "since").unwrap();
         restore(&slot, &transcript).unwrap();
-        assert!(slot.join("abc/old.txt").is_file(), "left in the trash, not deleted");
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        assert_eq!(read(&dir.path().join("abc/old.txt")), "old");
+        assert_eq!(read(&dir.path().join("abc/both.txt")), "since");
+        assert_eq!(read(&slot.join("abc/both.txt")), "before", "left in the trash, not deleted");
     }
 
     #[test]

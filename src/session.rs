@@ -61,6 +61,30 @@ impl SessionMeta {
             &self.name
         }
     }
+
+    /// What `claude --resume` takes for this session: its ID, or its
+    /// transcript when another project folder has a session with the same ID
+    /// (a folder copied after a repo moved), which Claude Code might open
+    /// instead.
+    pub fn resume_as(&self) -> String {
+        if self.has_copy() {
+            self.file_path.to_string_lossy().into_owned()
+        } else {
+            self.id.clone()
+        }
+    }
+
+    /// Another project folder has a session with the same ID.
+    pub fn has_copy(&self) -> bool {
+        let own = self.file_path.parent();
+        let copy = |project: std::fs::DirEntry| {
+            let project = project.path();
+            Some(project.as_path()) != own
+                && self.file_path.file_name().is_some_and(|name| project.join(name).is_file())
+        };
+        let projects = own.and_then(Path::parent).and_then(|dir| std::fs::read_dir(dir).ok());
+        projects.into_iter().flatten().flatten().any(copy)
+    }
 }
 
 /// Name a session the way Claude Code's `/rename` does: append a
@@ -68,18 +92,11 @@ impl SessionMeta {
 /// restored afterwards so renaming doesn't bump the session to the top of
 /// date-sorted lists (sessy's and `claude --resume`'s).
 pub fn write_custom_title(path: &Path, session_id: &str, title: &str) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::Write;
     let mut file = std::fs::OpenOptions::new().read(true).append(true).open(path)?;
+    let needs_newline = wait_for_whole_line(&mut file)?;
     let meta = file.metadata()?;
     let mtime = meta.modified().ok();
-    // Claude Code may be mid-write; never glue our entry onto a partial line.
-    let mut needs_newline = false;
-    if meta.len() > 0 {
-        file.seek(SeekFrom::Start(meta.len() - 1))?;
-        let mut last = [0u8; 1];
-        file.read_exact(&mut last)?;
-        needs_newline = last[0] != b'\n';
-    }
     let entry = serde_json::json!({
         "type": "custom-title",
         "customTitle": title,
@@ -91,11 +108,71 @@ pub fn write_custom_title(path: &Path, session_id: &str, title: &str) -> std::io
     }
     line.push_str(&entry.to_string());
     line.push('\n');
-    file.write_all(line.as_bytes())?;
+    if let Err(e) = file.write_all(line.as_bytes()) {
+        take_back(path, meta.len(), line.as_bytes());
+        return Err(e);
+    }
     if let Some(t) = mtime {
         let _ = file.set_modified(t);
     }
     Ok(())
+}
+
+/// Remove the part of `line` that did get written after byte `at` (a full
+/// disk), or the next entry would go on the same line. Not when anything
+/// else is there: Claude Code may have written since.
+fn take_back(path: &Path, at: u64, line: &[u8]) {
+    use std::io::{Read, Seek, SeekFrom};
+    // (Windows cuts a file only if it's open for more than appending.)
+    let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return;
+    };
+    let mut added = Vec::new();
+    let read = file.seek(SeekFrom::Start(at)).and_then(|_| {
+        Read::by_ref(&mut file).take(line.len() as u64 + 1).read_to_end(&mut added)
+    });
+    if read.is_ok() && !added.is_empty() && line.starts_with(&added) {
+        let _ = file.set_len(at);
+    }
+}
+
+/// Claude Code writes a big entry in pieces: a line of ours must not land
+/// between them. Gives it a moment to finish the last line, and an error if
+/// it doesn't. Returns whether that line still needs its newline (one left
+/// unfinished by a crash long ago, or whole without one).
+fn wait_for_whole_line(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::Duration;
+    /// Not written to for this long: nobody is in the middle of a line.
+    const SETTLED: Duration = Duration::from_secs(10);
+    /// How far back the start of the last line is looked for.
+    const MAX_LINE: u64 = 64 << 20;
+    for wait in [10, 20, 40, 80, 150, 200, 0] {
+        let meta = file.metadata()?;
+        if meta.len() == 0 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(meta.len() - 1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        if last[0] == b'\n' {
+            return Ok(false);
+        }
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age > SETTLED) {
+            return Ok(true);
+        }
+        let from = meta.len().saturating_sub(MAX_LINE);
+        file.seek(SeekFrom::Start(from))?;
+        let mut end = Vec::new();
+        Read::by_ref(file).take(meta.len() - from).read_to_end(&mut end)?;
+        let line = memchr::memrchr(b'\n', &end).map_or(&end[..], |i| &end[i + 1..]);
+        if crate::parser::is_whole_entry(line) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+    Err(std::io::Error::other("Claude Code is writing to it right now; try again in a moment"))
 }
 
 /// Extract a human-readable project name from a `cwd` path: the path under
@@ -112,11 +189,13 @@ pub fn extract_project_name(cwd: &str, home_dir: &str) -> String {
     if cwd == home_dir {
         return "~".to_string();
     }
-    let Some(rest) = cwd.strip_prefix(&format!("{}/", home_dir)) else {
+    // `C:\Users\me\code\shop` on Windows.
+    let separator = if home_dir.contains('\\') { '\\' } else { '/' };
+    let Some(rest) = cwd.strip_prefix(&format!("{}{}", home_dir, separator)) else {
         return cwd.to_string();
     };
     for root in SOURCE_ROOTS {
-        if let Some(inner) = rest.strip_prefix(&format!("{}/", root))
+        if let Some(inner) = rest.strip_prefix(&format!("{}{}", root, separator))
             && !inner.is_empty()
         {
             return inner.to_string();
@@ -241,6 +320,72 @@ mod tests {
 
         let scan = crate::parser::scan_session(&path).unwrap();
         assert_eq!(scan.tail.unwrap().rename, "Auth \"rework\"");
+    }
+
+    #[test]
+    fn test_a_rename_doesnt_split_a_line_being_written() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let half = r#"{"type":"user","message":{"cont"#;
+        std::fs::write(&path, half).unwrap();
+        assert!(write_custom_title(&path, "abc", "New").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), half, "left as it was");
+        // The rest comes while the rename waits.
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let mut claude = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                claude.write_all(b"ent\":\"hi\"}}\n").unwrap();
+            }
+        });
+        write_custom_title(&path, "abc", "New").unwrap();
+        writer.join().unwrap();
+        let scan = crate::parser::scan_session(&path).unwrap();
+        assert_eq!((scan.head.title.as_str(), scan.tail.unwrap().rename.as_str()), ("hi", "New"));
+        // What a crash left unfinished long ago doesn't stop it.
+        std::fs::write(&path, half).unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        write_custom_title(&path, "abc", "New").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn test_only_our_own_half_line_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let line = b"{\"type\":\"custom-title\"}\n";
+        for (added, left) in [("{\"type\":\"cus", ""), ("", ""), ("{\"type\":\"user\"}\n", "{\"type\":\"user\"}\n")] {
+            std::fs::write(&path, format!("one\n{}", added)).unwrap();
+            take_back(&path, 4, line);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("one\n{}", left));
+        }
+    }
+
+    #[test]
+    fn test_a_copied_session_is_resumed_by_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |project: &str, id: &str| {
+            std::fs::create_dir_all(dir.path().join(project)).unwrap();
+            let file_path = dir.path().join(project).join(format!("{}.jsonl", id));
+            std::fs::write(&file_path, "{}\n").unwrap();
+            SessionMeta { id: id.into(), file_path, ..Default::default() }
+        };
+        let (own, copy, single) = (at("-old", "a"), at("-new", "a"), at("-new", "b"));
+        assert_eq!(own.resume_as(), own.file_path.to_string_lossy());
+        assert_eq!(copy.resume_as(), copy.file_path.to_string_lossy());
+        assert_eq!(single.resume_as(), "b");
+    }
+
+    #[test]
+    fn test_project_name_on_windows() {
+        let home = r"C:\Users\me";
+        assert_eq!(extract_project_name(r"C:\Users\me\code\shop", home), "shop");
+        assert_eq!(extract_project_name(r"C:\Users\me\notes\2026", home), r"notes\2026");
+        assert_eq!(extract_project_name(r"C:\Users\me", home), "~");
+        assert_eq!(extract_project_name(r"D:\work", home), r"D:\work");
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Sessions open in a running Claude Code right now. Every interactive
-//! Claude Code process keeps `<config>/sessions/<pid>.json` holding its
-//! `sessionId` and a `status` ("busy" while it works).
+//! Sessions open in a running Claude Code right now. Every Claude Code
+//! process with a conversation keeps `<config>/sessions/<pid>.json` holding
+//! its `sessionId`, a `status` ("busy" while it works) and its `kind`
+//! ("interactive", or "bg" for one running in the background).
 
-use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -11,22 +12,45 @@ pub struct LiveSession {
     pub pid: u32,
     /// Claude is working (vs. waiting for input).
     pub busy: bool,
+    /// It runs in the background: resuming it opens it here (`claude
+    /// attach`) instead of starting a second Claude Code on it.
+    pub background: bool,
 }
 
-#[derive(Deserialize)]
 struct PidFile {
     pid: u32,
-    #[serde(rename = "sessionId")]
     session_id: String,
-    #[serde(default)]
-    status: String,
+    busy: bool,
+    background: bool,
     /// When Claude Code started (Unix milliseconds).
-    #[serde(rename = "startedAt", default)]
     started_at: Option<i64>,
     /// Its process's start as the system gives it (clock ticks since boot on
     /// Linux, a date on macOS).
-    #[serde(rename = "procStart", default)]
-    proc_start: Option<serde_json::Value>,
+    proc_start: Option<String>,
+}
+
+impl PidFile {
+    /// Only the pid and session have to be there: a session that's open must
+    /// not look closed because another field has changed its form.
+    fn parse(text: &str) -> Option<Self> {
+        let file: Value = serde_json::from_str(text).ok()?;
+        let text = |key: &str| file.get(key).and_then(Value::as_str);
+        Some(Self {
+            pid: u32::try_from(file.get("pid")?.as_u64()?).ok()?,
+            session_id: text("sessionId").filter(|id| !id.is_empty())?.to_string(),
+            busy: text("status") == Some("busy"),
+            background: text("kind") == Some("bg"),
+            started_at: file.get("startedAt").and_then(|v| match v {
+                Value::String(s) => crate::dates::parse_timestamp(s)?.checked_mul(1000),
+                v => v.as_i64().or_else(|| v.as_f64().map(|ms| ms as i64)),
+            }),
+            proc_start: match file.get("procStart") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(v) => Some(v.to_string()),
+            },
+        })
+    }
 }
 
 /// `~/.claude/sessions` (or under `$CLAUDE_CONFIG_DIR`).
@@ -56,8 +80,7 @@ fn started_later(file: &PidFile) -> bool {
     };
     // The date is worked out from today's clock on Linux, which may have been
     // set since; the system's own number for it settles that.
-    let recorded = file.proc_start.as_ref().map(|v| v.as_str().map_or(v.to_string(), String::from));
-    process.date > claude / 1000 + SLACK && (process.raw.is_none() || process.raw != recorded)
+    process.date > claude / 1000 + SLACK && (process.raw.is_none() || process.raw != file.proc_start)
 }
 
 struct ProcessStart {
@@ -74,25 +97,22 @@ fn scan_with(dir: &Path, alive: impl Fn(&PidFile) -> bool) -> HashMap<String, Li
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let is_file = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+        if !is_file || path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(file) = serde_json::from_str::<PidFile>(&text) else {
+        let Some(file) = PidFile::parse(&text).filter(|file| alive(file)) else {
             continue;
         };
-        if file.session_id.is_empty() || !alive(&file) {
-            continue;
+        let session = LiveSession { pid: file.pid, busy: file.busy, background: file.background };
+        // Should two have it open, the one at a terminal counts.
+        let known = live.entry(file.session_id).or_insert(session);
+        if known.background {
+            *known = session;
         }
-        live.insert(
-            file.session_id,
-            LiveSession {
-                pid: file.pid,
-                busy: file.status == "busy",
-            },
-        );
     }
     live
 }
@@ -185,21 +205,38 @@ mod tests {
 
         let live = scan_with(dir.path(), |file| file.pid != 300);
         assert_eq!(live.len(), 2);
-        assert_eq!(
-            live["aaa"],
-            LiveSession {
-                pid: 100,
-                busy: true
-            }
-        );
-        assert_eq!(
-            live["bbb"],
-            LiveSession {
-                pid: 200,
-                busy: false
-            }
-        );
+        assert_eq!(live["aaa"], LiveSession { pid: 100, busy: true, background: false });
+        assert_eq!(live["bbb"], LiveSession { pid: 200, busy: false, background: false });
         assert!(!live.contains_key("ccc"), "its process is gone");
+    }
+
+    #[test]
+    fn background_sessions_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| std::fs::write(dir.path().join(name), body).unwrap();
+        write("1.json", r#"{"pid":1,"sessionId":"a","kind":"bg","status":"busy"}"#);
+        write("2.json", r#"{"pid":2,"sessionId":"b","kind":"bg"}"#);
+        write("3.json", r#"{"pid":3,"sessionId":"b","kind":"interactive"}"#);
+        let live = scan_with(dir.path(), |_| true);
+        assert_eq!(live["a"], LiveSession { pid: 1, busy: true, background: true });
+        assert_eq!(live["b"], LiveSession { pid: 3, busy: false, background: false });
+    }
+
+    #[test]
+    fn a_field_in_another_form_doesnt_make_it_look_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| std::fs::write(dir.path().join(name), body).unwrap();
+        write("1.json", r#"{"pid":1,"sessionId":"a","status":null,"startedAt":null}"#);
+        write("2.json", r#"{"pid":2,"sessionId":"b","status":{"now":"busy"},"procStart":7}"#);
+        write("3.json", r#"{"pid":3,"sessionId":"c","startedAt":"2099-12-22T10:00:00Z"}"#);
+        write("4.json", r#"{"pid":4,"sessionId":""}"#);
+        write("5.json", r#"{"pid":-5,"sessionId":"e"}"#);
+        let live = scan_with(dir.path(), |_| true);
+        let mut open: Vec<&str> = live.keys().map(String::as_str).collect();
+        open.sort();
+        assert_eq!(open, ["a", "b", "c"]);
+        let file = PidFile::parse(r#"{"pid":3,"sessionId":"c","startedAt":"2026-11-10T11:00:00Z"}"#);
+        assert_eq!(file.unwrap().started_at, Some(1_794_308_400_000));
     }
 
     #[test]
@@ -217,7 +254,8 @@ mod tests {
         let file = |started_at| PidFile {
             pid: std::process::id(),
             session_id: "a".into(),
-            status: String::new(),
+            busy: false,
+            background: false,
             started_at,
             proc_start: None,
         };
@@ -226,7 +264,7 @@ mod tests {
         assert!(still_running(&file(None)), "can't tell: it's running");
         // Linux: the clock was set forward since, but it's the same process.
         let mut same = file(Some(now - 3_600_000));
-        same.proc_start = process_start(same.pid).unwrap().raw.map(Into::into);
+        same.proc_start = process_start(same.pid).unwrap().raw;
         assert_eq!(still_running(&same), cfg!(target_os = "linux"));
     }
 

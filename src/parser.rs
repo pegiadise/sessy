@@ -2,11 +2,12 @@ use crate::dates::{local_day, parse_timestamp, Date};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 fn ticket_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -62,6 +63,49 @@ impl Speaker {
 pub struct ConversationMessage {
     pub role: Role,
     pub text: String,
+    /// Taken back in Claude Code (see `Branches`).
+    pub rewound: bool,
+}
+
+/// The entry on `line`. Claude Code cuts text by UTF-16 units, so a line can
+/// hold half an emoji (`\ud83d` without its other half), which isn't valid
+/// JSON text; the half becomes `\u{FFFD}` instead of the message being lost.
+pub fn parse_entry(line: &[u8]) -> Option<Value> {
+    serde_json::from_slice(line).ok().or_else(|| serde_json::from_slice(&mended(line)?).ok())
+}
+
+/// `line` with what isn't text in it replaced, `None` when nothing was.
+fn mended(line: &[u8]) -> Option<Vec<u8>> {
+    /// The UTF-16 unit an escape (`\uXXXX`) at the start of `s` stands for.
+    fn unit(s: &[u8]) -> Option<u16> {
+        let hex = s.strip_prefix(b"\\u")?.get(..4)?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+    let line = String::from_utf8_lossy(line);
+    let mut changed = matches!(line, std::borrow::Cow::Owned(_));
+    let line = line.as_bytes();
+    let mut out = Vec::with_capacity(line.len());
+    let mut at = 0;
+    while at < line.len() {
+        let next = memchr::memchr(b'\\', &line[at..]).map_or(line.len(), |i| at + i);
+        out.extend_from_slice(&line[at..next]);
+        at = next;
+        let len = match (unit(&line[at..]), line.get(at + 6..).and_then(unit)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                out.extend_from_slice(b"\\ufffd");
+                changed = true;
+                at += 6;
+                continue;
+            }
+            // Any other escape: it and what it escapes (`\\`, `\"`).
+            _ => 2,
+        };
+        let to = (at + len).min(line.len());
+        out.extend_from_slice(&line[at..to]);
+        at = to;
+    }
+    changed.then_some(out)
 }
 
 /// A pull request Claude Code linked to the session (`type: "pr-link"`).
@@ -78,7 +122,6 @@ pub struct HeadMeta {
     pub branch: String,
     pub slug: String,
     pub first_timestamp: String,
-    pub cwd: String,
 }
 
 pub struct TailMeta {
@@ -199,21 +242,31 @@ fn is_injected_context(text: &str) -> bool {
 }
 
 /// Prompts typed while Claude was busy are logged as queued-command
-/// attachments; a few also come back as a `type:"user"` turn later. This
-/// counts each prompt once.
+/// attachments, and one may come back as a `type:"user"` turn right after.
+/// This counts it once. The same words later on ("continue") are a prompt of
+/// their own: only what's queued since the last message is remembered.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct QueuedPrompts(std::collections::HashSet<String>);
+struct QueuedPrompts(Vec<String>);
 
 impl QueuedPrompts {
     /// Whether `text` (queued, or an ordinary turn) is a prompt not seen
     /// before.
     fn is_new(&mut self, queued: bool, text: &str) -> bool {
         if queued {
-            self.0.insert(text.to_string());
-            true
-        } else {
-            !self.0.remove(text)
+            self.0.push(text.to_string());
+            return true;
         }
+        if let Some(i) = self.0.iter().position(|q| q == text) {
+            self.0.remove(i);
+            return false;
+        }
+        self.0.clear();
+        true
+    }
+
+    /// Claude has said or done something since.
+    fn answered(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -361,6 +414,8 @@ fn push_search_text(out: &mut String, text: &str) {
 /// inputs (commands, paths, …), and tool-result output. Command noise is
 /// left out (a slash command's arguments are kept), as are images and JSON
 /// structure.
+///
+/// Changing what it gives needs a new `index::VERSION`.
 pub fn for_each_search_piece(entry: &Value, f: &mut dyn FnMut(&str)) {
     if let Some(prompt) = queued_prompt(entry) {
         if let Some(text) = typed_text(prompt) {
@@ -404,12 +459,8 @@ pub fn for_each_search_piece(entry: &Value, f: &mut dyn FnMut(&str)) {
                         }
                     }
                     Some("tool_use") => {
-                        if let Some(input) = block.get("input").and_then(|i| i.as_object()) {
-                            for value in input.values() {
-                                if let Some(s) = value.as_str() {
-                                    f(s);
-                                }
-                            }
+                        if let Some(input) = block.get("input") {
+                            for_each_string(input, f);
                         }
                     }
                     Some("tool_result") => match block.get("content") {
@@ -427,6 +478,17 @@ pub fn for_each_search_piece(entry: &Value, f: &mut dyn FnMut(&str)) {
                 }
             }
         }
+        _ => {}
+    }
+}
+
+/// The strings in `value`, however deep (the edits of a MultiEdit, the
+/// answers offered by a question).
+fn for_each_string(value: &Value, f: &mut dyn FnMut(&str)) {
+    match value {
+        Value::String(s) => f(s),
+        Value::Array(items) => items.iter().for_each(|v| for_each_string(v, f)),
+        Value::Object(fields) => fields.values().for_each(|v| for_each_string(v, f)),
         _ => {}
     }
 }
@@ -491,13 +553,16 @@ struct Common {
     entrypoint: Option<String>,
     #[serde(rename = "attributionSkill")]
     skill: Option<String>,
+    /// Where `/cd` moved the session to.
+    #[serde(rename = "relocatedCwd")]
+    relocated: Option<String>,
 }
 
 impl Common {
     fn read(line: &[u8]) -> Option<Self> {
         // A field of another type, or one there twice, fails the quick way.
         serde_json::from_slice(line).ok().or_else(|| {
-            let entry: Value = serde_json::from_slice(line).ok()?;
+            let entry = parse_entry(line)?;
             let text = |key: &str| Some(entry.get(key)?.as_str()?.to_string());
             entry.is_object().then(|| Common {
                 kind: text("type"),
@@ -508,6 +573,7 @@ impl Common {
                 version: text("version"),
                 entrypoint: text("entrypoint"),
                 skill: text("attributionSkill"),
+                relocated: text("relocatedCwd"),
             })
         })
     }
@@ -546,6 +612,8 @@ struct More {
     /// What to call a session with nothing but command noise.
     noise_title: Option<String>,
     prompt: Option<Prompt>,
+    /// Claude's own message (not a subagent's).
+    reply: bool,
 }
 
 /// Something the person typed.
@@ -562,7 +630,9 @@ pub fn digest(line: &[u8], text: &mut String) -> Option<Digest> {
     if !common.has_more(line) {
         return Some(Digest { common, more: None });
     }
-    let entry: Value = serde_json::from_slice(line).ok()?;
+    let Some(entry) = parse_entry(line) else {
+        return Some(Digest { common, more: None });
+    };
     let string = |key: &str| entry.get(key).and_then(|v| v.as_str());
     let mut more = More::default();
 
@@ -622,6 +692,7 @@ pub fn digest(line: &[u8], text: &mut String) -> Option<Digest> {
     // Sidechain turns belong to subagents, not the person; the preview
     // skips them, so titles and counts must too.
     if !flag(&entry, "isSidechain") {
+        more.reply = common.kind.as_deref() == Some("assistant");
         more.prompt = human_text(&entry).map(|text| Prompt {
             text,
             queued: queued_prompt(&entry).is_some(),
@@ -636,7 +707,7 @@ pub fn subagent_text(line: &[u8], text: &mut String) {
     if !Common::read(line).is_some_and(|c| c.has_more(line)) {
         return;
     }
-    if let Ok(entry) = serde_json::from_slice::<Value>(line) {
+    if let Some(entry) = parse_entry(line) {
         for_each_search_piece(&entry, &mut |piece| push_search_text(text, piece));
     }
 }
@@ -665,6 +736,9 @@ pub struct Scanner {
     prs: Vec<PrLink>,
     recap: String,
     last_branch: String,
+    /// The directories it was in, in order, and where `/cd` last moved it.
+    cwds: Vec<String>,
+    relocated: String,
     /// Prompts queued while Claude was busy, not yet seen again as a turn.
     queued: QueuedPrompts,
     /// Some of it ran headless (`claude -p`, the SDK).
@@ -703,7 +777,17 @@ impl Scanner {
         }
         fill(&mut self.cc_version, common.version);
         fill(&mut self.working_head.slug, common.slug);
-        fill(&mut self.working_head.cwd, common.cwd);
+        if let Some(cwd) = common.cwd.filter(|c| !c.is_empty()) {
+            /// Enough to find the one it's stored under; `cd` in a tool call
+            /// adds one too.
+            const MAX_CWDS: usize = 64;
+            if self.cwds.last() != Some(&cwd) && self.cwds.len() < MAX_CWDS && !self.cwds.contains(&cwd) {
+                self.cwds.push(cwd);
+            }
+        }
+        if let Some(relocated) = common.relocated.filter(|c| !c.is_empty()) {
+            self.relocated = relocated;
+        }
         if let Some(ts) = common.timestamp {
             fill(&mut self.working_head.first_timestamp, Some(ts.clone()));
             self.last_timestamp = ts;
@@ -734,6 +818,9 @@ impl Scanner {
                 self.prs.push(pr);
             }
         }
+        if more.reply {
+            self.queued.answered();
+        }
         if let Some(prompt) = more.prompt.filter(|p| self.queued.is_new(p.queued, &p.text)) {
             let line = one_line(&prompt.text, 200);
             self.message_count += 1;
@@ -742,6 +829,21 @@ impl Scanner {
             }
             self.last_human_message = line;
         }
+    }
+
+    /// The directory of a session stored in the project folder `folder`: the
+    /// one that folder is named after (`/cd` moves a session to another), or
+    /// else where it was moved to or started.
+    pub fn directory(&self, folder: &str) -> &str {
+        let moved = Some(&self.relocated).filter(|c| !c.is_empty());
+        let stored_under = |cwd: &&String| crate::index::is_project_folder(folder, cwd);
+        moved
+            .into_iter()
+            .chain(&self.cwds)
+            .find(stored_under)
+            .or(moved)
+            .or(self.cwds.first())
+            .map_or("", String::as_str)
     }
 
     /// What the scan found so far, `None` when nothing listable (no prompt,
@@ -812,19 +914,123 @@ pub fn scan_session(path: &Path) -> Option<ScanResult> {
     scanner.result()
 }
 
-/// User + assistant text messages, with tool use filtered out. Used by export.
-pub fn extract_conversation(path: &Path) -> Vec<ConversationMessage> {
-    extract_conversation_ext(path, false)
-        .into_iter()
-        .filter_map(|(speaker, text)| {
-            let role = match speaker {
-                Speaker::User => Role::User,
-                Speaker::Assistant => Role::Assistant,
-                Speaker::Tool | Speaker::Recap | Speaker::Day => return None,
-            };
-            Some(ConversationMessage { role, text })
-        })
-        .collect()
+/// User + assistant text messages, with tool use filtered out. Used by
+/// export. An error when the transcript can't be read.
+pub fn extract_conversation(path: &Path) -> std::io::Result<Vec<ConversationMessage>> {
+    File::open(path)?;
+    let mut tail = ConversationTail::new(false);
+    let lines = read_conversation(path, &mut tail).lines;
+    let rewound = tail.rewound();
+    let messages = lines.into_iter().enumerate().filter_map(|(i, (speaker, text))| {
+        let role = match speaker {
+            Speaker::User => Role::User,
+            Speaker::Assistant => Role::Assistant,
+            Speaker::Tool | Speaker::Recap | Speaker::Day => return None,
+        };
+        Some(ConversationMessage { role, text, rewound: rewound.iter().any(|r| r.contains(&i)) })
+    });
+    Ok(messages.collect())
+}
+
+/// Which entries of a transcript the conversation still has. Each entry
+/// names the one it follows; going back to an earlier message in Claude Code
+/// (Esc twice, `/rewind`, taking back a prompt just sent) and writing on
+/// from there leaves what came after it in the file, on a branch that ends.
+#[derive(Debug, Clone, Default)]
+struct Branches {
+    /// The entries so far, by a hash of their `uuid`.
+    known: HashMap<u64, usize>,
+    /// Per entry: the one it follows, and the prompt it answers (itself for
+    /// a prompt).
+    entries: Vec<(Option<usize>, Option<usize>)>,
+    /// The last message: the end of the conversation.
+    end: Option<usize>,
+    /// The lines given out for an entry: first, how many, and its prompt.
+    lines: Vec<(usize, usize, usize)>,
+    /// The lines that are day rules.
+    rules: Vec<usize>,
+}
+
+impl Branches {
+    /// Take in the next entry. `None` when it has no place in the
+    /// conversation of its own; `Some(false)` when it was there before
+    /// (Claude Code sometimes writes one twice).
+    fn add(&mut self, entry: &Value) -> Option<bool> {
+        fn id(uuid: &str) -> u64 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            uuid.hash(&mut hasher);
+            hasher.finish()
+        }
+        let string = |key: &str| entry.get(key).and_then(|v| v.as_str());
+        let uuid = id(string("uuid")?);
+        if self.known.contains_key(&uuid) {
+            return Some(false);
+        }
+        // Compacting starts a new chain, which goes on from what's there, and
+        // so does an entry whose parent isn't in the file. A prompt with no
+        // parent is the conversation started over.
+        let compacted = string("subtype") == Some("compact_boundary");
+        let before = self.entries.len().checked_sub(1);
+        let parent = match string("parentUuid").filter(|_| !compacted) {
+            Some(parent) => self.known.get(&id(parent)).copied().or(before),
+            None if entry.get("parentUuid").is_some_and(Value::is_null) && human_text(entry).is_some() => None,
+            None => before,
+        };
+        let at = self.entries.len();
+        self.entries.push((parent, parent.and_then(|p| self.entries[p].1)));
+        self.known.insert(uuid, at);
+        // (A prompt typed while Claude works is an attachment.)
+        if matches!(string("type"), Some("user" | "assistant")) || human_text(entry).is_some() {
+            self.end = Some(at);
+        }
+        Some(true)
+    }
+
+    /// The entry just added gave `count` lines from `first`, something the
+    /// person typed among them or not.
+    fn gave_lines(&mut self, first: usize, count: usize, typed: bool) {
+        let Some(at) = self.entries.len().checked_sub(1) else {
+            return;
+        };
+        if typed {
+            self.entries[at].1 = Some(at);
+        }
+        if let Some(prompt) = self.entries[at].1 {
+            self.lines.push((first, count, prompt));
+        }
+    }
+
+    /// A day rule went in as line `at`, before what was there.
+    fn rule_inserted(&mut self, at: usize) {
+        let lines = self.lines.iter_mut().map(|(first, _, _)| first);
+        for line in lines.chain(&mut self.rules).filter(|line| **line >= at) {
+            *line += 1;
+        }
+        self.rules.push(at);
+    }
+
+    /// The lines of prompts the conversation no longer has, and of what was
+    /// said to them.
+    fn rewound(&self) -> Vec<Range<usize>> {
+        let mut kept = vec![false; self.entries.len()];
+        let mut at = self.end;
+        // (Each follows an earlier one, so this ends.)
+        while let Some(i) = at {
+            kept[i] = true;
+            at = self.entries[i].0;
+        }
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for &(first, count, _) in self.lines.iter().filter(|(_, _, prompt)| !kept[*prompt]) {
+            match out.last_mut() {
+                Some(last) if first <= last.end + usize::from(self.rules.contains(&last.end)) => {
+                    last.end = first + count
+                }
+                _ => out.push(first..first + count),
+            }
+        }
+        out
+    }
 }
 
 /// Extract the conversation as `(speaker, text)` pairs. When `include_tools` is
@@ -858,6 +1064,8 @@ pub struct ConversationTail {
     last_day: Option<Date>,
     /// Day rules are in: more than one day so far.
     ruled: bool,
+    /// (Shared: a tail is copied for each look at what's new.)
+    branches: Arc<Branches>,
 }
 
 impl ConversationTail {
@@ -872,7 +1080,14 @@ impl ConversationTail {
             first_day: None,
             last_day: None,
             ruled: false,
+            branches: Default::default(),
         }
+    }
+
+    /// Which of the lines given out so far were taken back in Claude Code:
+    /// what's read later can change that.
+    pub fn rewound(&self) -> Vec<Range<usize>> {
+        self.branches.rewound()
     }
 }
 
@@ -900,6 +1115,8 @@ pub fn read_conversation(path: &Path, tail: &mut ConversationTail) -> MoreConver
         return more;
     }
     let start = tail.emitted;
+    let mut branches = std::mem::take(&mut tail.branches);
+    let tree = Arc::make_mut(&mut branches);
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     let mut messages: Vec<(Speaker, String)> = Vec::new();
@@ -909,9 +1126,7 @@ pub fn read_conversation(path: &Path, tail: &mut ConversationTail) -> MoreConver
             Ok(n) if n > 0 => n,
             _ => break,
         };
-        let entry = std::str::from_utf8(&buf)
-            .ok()
-            .and_then(|line| serde_json::from_str::<Value>(line.trim_end()).ok());
+        let entry = parse_entry(buf.trim_ascii_end());
         // A last line with no newline yet is still being written, unless it's
         // whole JSON already (a file that just doesn't end in a newline).
         if buf.last() != Some(&b'\n') && entry.is_none() {
@@ -922,6 +1137,10 @@ pub fn read_conversation(path: &Path, tail: &mut ConversationTail) -> MoreConver
             continue;
         };
         if flag(&entry, "isSidechain") {
+            continue;
+        }
+        let place = tree.add(&entry);
+        if place == Some(false) {
             continue;
         }
         messages.clear();
@@ -943,19 +1162,25 @@ pub fn read_conversation(path: &Path, tail: &mut ConversationTail) -> MoreConver
                             } else {
                                 more.first_rule = Some(rule);
                             }
+                            tree.rule_inserted(at);
                             tail.emitted += 1;
                         }
                     }
                     more.lines.push((Speaker::Day, day_rule(day)));
+                    tree.rule_inserted(tail.emitted);
                     tail.emitted += 1;
                 }
                 Some(_) => {}
             }
             tail.last_day = Some(day);
         }
+        if place.is_some() {
+            tree.gave_lines(tail.emitted, messages.len(), messages[0].0 == Speaker::User);
+        }
         tail.emitted += messages.len();
         more.lines.append(&mut messages);
     }
+    tail.branches = branches;
     tail.seen = tail.seen.max(tail.scanned);
     more
 }
@@ -973,6 +1198,7 @@ fn conversation_lines(entry: &Value, tail: &mut ConversationTail, out: &mut Vec<
             }
         }
         "assistant" => {
+            tail.queued.answered();
             let Some(content) = entry
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -1048,7 +1274,7 @@ mod tests {
 
     #[test]
     fn test_extract_conversation_filters_correctly() {
-        let messages = extract_conversation(&fixture_path("simple_session.jsonl"));
+        let messages = extract_conversation(&fixture_path("simple_session.jsonl")).unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0].role, Role::User);
         assert_eq!(messages[0].text, "build a cool thing");
@@ -1106,11 +1332,15 @@ mod tests {
             serde_json::json!({"type": "user", "timestamp": ts, "message": {"content": text}})
                 .to_string()
         };
-        // Midday UTC keeps the local day the same in any timezone.
+        // The days are the reader's.
+        let at = |day, hour| {
+            let at = crate::dates::at(2026, 11, day, hour, 0);
+            jiff::Timestamp::from_second(at).unwrap().to_string()
+        };
         let body = [
-            line("2026-11-09T12:00:00Z", "first"),
-            line("2026-11-09T12:30:00Z", "same day"),
-            line("2026-11-11T12:00:00Z", "two days later"),
+            line(&at(9, 1), "first"),
+            line(&at(9, 23), "same day"),
+            line(&at(11, 12), "two days later"),
         ]
         .join("\n");
         std::fs::write(&path, body).unwrap();
@@ -1123,10 +1353,10 @@ mod tests {
         assert_eq!(got[0].1, "Mon Nov 9, 2026");
         assert_eq!(got[3].1, "Wed Nov 11, 2026");
         // Export leaves the rules out.
-        assert_eq!(extract_conversation(&path).len(), 3);
+        assert_eq!(extract_conversation(&path).unwrap().len(), 3);
 
         // One day: no rules at all.
-        std::fs::write(&path, line("2026-11-09T12:00:00Z", "only")).unwrap();
+        std::fs::write(&path, line(&at(9, 12), "only")).unwrap();
         assert_eq!(extract_conversation_ext(&path, false).len(), 1);
     }
 
@@ -1146,14 +1376,14 @@ mod tests {
 
     #[test]
     fn test_extract_conversation_skips_sidechain() {
-        let messages = extract_conversation(&fixture_path("complex_session.jsonl"));
+        let messages = extract_conversation(&fixture_path("complex_session.jsonl")).unwrap();
         let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
         assert!(!texts.contains(&"This is a sidechain message."));
     }
 
     #[test]
     fn test_extract_conversation_skips_meta_user() {
-        let messages = extract_conversation(&fixture_path("complex_session.jsonl"));
+        let messages = extract_conversation(&fixture_path("complex_session.jsonl")).unwrap();
         let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
         assert!(!texts.contains(&"skill loaded: auth-helper"));
         assert!(!texts.iter().any(|t| t.contains("local-command-caveat")));
@@ -1566,10 +1796,231 @@ mod tests {
         assert_eq!(result.message_count, 1);
     }
 
+    /// A transcript of these entries.
+    fn written(entries: &[Value]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, entries.iter().map(|e| format!("{}\n", e)).collect::<String>()).unwrap();
+        (dir, path)
+    }
+
+    /// An entry `id` after `parent`: a prompt, or (`says`) Claude's answer.
+    fn prompt(id: &str, parent: Option<&str>, text: &str) -> Value {
+        serde_json::json!({"type": "user", "uuid": id, "parentUuid": parent, "message": {"content": text}})
+    }
+
+    fn says(id: &str, parent: &str, text: &str) -> Value {
+        serde_json::json!({"type": "assistant", "uuid": id, "parentUuid": parent,
+                           "message": {"content": [{"type": "text", "text": text}]}})
+    }
+
+    fn typed_ahead(text: &str) -> Value {
+        serde_json::json!({"type": "attachment", "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"}, "prompt": text}})
+    }
+
+    fn texts(path: &Path) -> Vec<String> {
+        extract_conversation(path).unwrap().into_iter().map(|m| m.text).collect()
+    }
+
+    fn rewound(path: &Path) -> Vec<String> {
+        let messages = extract_conversation(path).unwrap();
+        messages.into_iter().filter(|m| m.rewound).map(|m| m.text).collect()
+    }
+
     #[test]
-    fn test_extract_conversation_missing_file_returns_empty() {
+    fn half_an_emoji_doesnt_lose_the_message() {
+        let whole = prompt("a", None, "please keep CUT").to_string();
+        for (cut, shown) in [
+            (r"\ud83d", "please keep \u{fffd}"),
+            (r"\udc22x", "please keep \u{fffd}x"),
+            (r"\ud83d\ud83d\udc22", "please keep \u{fffd}🐢"),
+            (r"\\ud83d \ud83d", "please keep \\ud83d \u{fffd}"),
+        ] {
+            let line = whole.replace("CUT", cut);
+            let entry = parse_entry(line.as_bytes()).unwrap();
+            assert_eq!(entry["message"]["content"], shown);
+            let mut text = String::new();
+            let digest = digest(line.as_bytes(), &mut text).unwrap();
+            assert!(digest.more.is_some() && text.contains("please keep"));
+        }
+        let mut bytes = whole.into_bytes();
+        let at = bytes.iter().position(|&b| b == b'C').unwrap();
+        bytes[at] = 0xff;
+        assert_eq!(parse_entry(&bytes).unwrap()["message"]["content"], "please keep \u{fffd}UT");
+        assert!(parse_entry(br#"{"type":"user","mess"#).is_none(), "half a line isn't an entry");
+        assert!(parse_entry(br#"{"a":"\ud83d"#).is_none());
+    }
+
+    #[test]
+    fn a_prompt_typed_again_later_counts() {
+        let again = [
+            prompt("1", None, "start"),
+            typed_ahead("continue"),
+            says("2", "1", "did part one"),
+            prompt("3", Some("2"), "continue"),
+            says("4", "3", "did part two"),
+        ];
+        let (_dir, path) = written(&again);
+        assert_eq!(texts(&path), ["start", "continue", "did part one", "continue", "did part two"]);
+        assert_eq!(scan_session(&path).unwrap().message_count, 3);
+        // The queued ones coming back right away are the same prompts.
+        let back = [
+            prompt("1", None, "start"),
+            typed_ahead("a"),
+            typed_ahead("b"),
+            prompt("2", Some("1"), "a"),
+            prompt("3", Some("2"), "b"),
+        ];
+        let (_dir, path) = written(&back);
+        assert_eq!(texts(&path), ["start", "a", "b"]);
+        assert_eq!(scan_session(&path).unwrap().message_count, 3);
+    }
+
+    #[test]
+    fn the_words_in_nested_tool_input_are_searched() {
+        let line = serde_json::json!({"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "name": "MultiEdit",
+            "input": {"file_path": "a.rs", "edits": [{"old_string": "foo", "new_string": "needle_fn()"}]}}]}});
+        let mut text = String::new();
+        digest(line.to_string().as_bytes(), &mut text);
+        assert!(text.contains("a.rs") && text.contains("needle_fn"), "{:?}", text);
+    }
+
+    #[test]
+    fn a_moved_session_is_where_it_is_stored() {
+        let entry = |cwd: &str| {
+            let mut e = prompt("x", None, "hi");
+            e["cwd"] = cwd.into();
+            e
+        };
+        let directory = |entries: &[Value], folder: &str| {
+            let mut scanner = Scanner::default();
+            for e in entries {
+                scanner.apply(digest(e.to_string().as_bytes(), &mut String::new()).unwrap());
+            }
+            scanner.directory(folder).to_string()
+        };
+        let moved = serde_json::json!({"type": "relocated", "relocatedCwd": "/work/api"});
+        let went = [entry("/work/app"), entry("/work/app/src"), moved, entry("/work/api")];
+        assert_eq!(directory(&went[..2], "-work-app"), "/work/app");
+        assert_eq!(directory(&went, "-work-api"), "/work/api");
+        assert_eq!(directory(&went, "-work-app"), "/work/app", "its folder says otherwise");
+        assert_eq!(directory(&went, "-elsewhere"), "/work/api");
+        // Moved before versions that say so: found by its folder's name.
+        assert_eq!(directory(&[entry("/work/app"), entry("/work/api")], "-work-api"), "/work/api");
+        assert_eq!(directory(&[entry("/work/app"), entry("/work/api")], "-elsewhere"), "/work/app");
+        assert_eq!(directory(&[prompt("x", None, "hi")], "-work-app"), "");
+    }
+
+    #[test]
+    fn what_was_rewound_is_told_apart() {
+        // Back to before "wrong way", and on from there.
+        let entries = [
+            prompt("1", None, "start"),
+            says("2", "1", "started"),
+            prompt("3", Some("2"), "wrong way"),
+            says("4", "3", "going wrong"),
+            prompt("5", Some("2"), "right way"),
+            says("6", "5", "going right"),
+        ];
+        let (_dir, path) = written(&entries);
+        assert_eq!(rewound(&path), ["wrong way", "going wrong"]);
+        assert_eq!(texts(&path).len(), 6, "still there");
+        // Not gone back (yet): nothing is.
+        let (_dir, path) = written(&entries[..4]);
+        assert!(rewound(&path).is_empty());
+        // The very first prompt, edited before it was answered.
+        let first = [prompt("1", None, "strat"), prompt("2", None, "start"), says("3", "2", "started")];
+        let (_dir, path) = written(&first);
+        assert_eq!(rewound(&path), ["strat"]);
+    }
+
+    #[test]
+    fn a_prompt_kept_between_two_rewound_ones_is_not_marked() {
+        let on = |day: &str, mut entry: Value| {
+            entry["timestamp"] = format!("2026-11-{}T12:00:00Z", day).into();
+            entry
+        };
+        let entries = [
+            on("09", prompt("1", None, "start")),
+            on("09", prompt("2", Some("1"), "wrong")),
+            on("09", prompt("3", Some("1"), "kept")),
+            on("09", prompt("4", Some("3"), "wrong again")),
+            // The same branch, days later.
+            on("12", says("5", "4", "going wrong")),
+            on("12", prompt("6", Some("3"), "right")),
+        ];
+        let (_dir, path) = written(&entries);
+        assert_eq!(rewound(&path), ["wrong", "wrong again", "going wrong"]);
+        let mut tail = ConversationTail::new(false);
+        let lines = read_conversation(&path, &mut tail).lines;
+        assert_eq!(lines.iter().filter(|(s, _)| *s == Speaker::Day).count(), 2);
+        assert_eq!(tail.rewound(), [2..3, 4..7], "one part, the rule in it included");
+    }
+
+    #[test]
+    fn a_prompt_typed_while_claude_works_is_not_rewound() {
+        let mut ahead = typed_ahead("and then this");
+        ahead["uuid"] = "3".into();
+        ahead["parentUuid"] = "2".into();
+        let (_dir, path) = written(&[prompt("1", None, "start"), says("2", "1", "started"), ahead]);
+        assert_eq!(texts(&path).len(), 3);
+        assert!(rewound(&path).is_empty());
+    }
+
+    #[test]
+    fn compacting_and_gaps_dont_look_like_a_rewind() {
+        let boundary = serde_json::json!({"type": "system", "subtype": "compact_boundary", "uuid": "4",
+                                          "parentUuid": null, "logicalParentUuid": "2", "content": "Conversation compacted"});
+        let entries = [
+            prompt("1", None, "start"),
+            says("2", "1", "started"),
+            prompt("3", Some("2"), "/compact"),
+            boundary,
+            prompt("5", Some("4"), "go on"),
+            says("6", "5", "going on"),
+            // Its parent isn't in the file.
+            says("7", "lost", "still going"),
+            // Written twice.
+            says("6", "5", "going on"),
+            prompt("8", Some("7"), "thanks"),
+        ];
+        let (_dir, path) = written(&entries);
+        assert!(rewound(&path).is_empty(), "{:?}", rewound(&path));
+        assert_eq!(texts(&path).iter().filter(|t| *t == "going on").count(), 1);
+        // Two tools at once: both results follow, on branches of their own.
+        let tools = [
+            prompt("1", None, "start"),
+            says("2", "1", "one"),
+            says("3", "2", "two"),
+            says("4", "2", "three"),
+        ];
+        let (_dir, path) = written(&tools);
+        assert!(rewound(&path).is_empty());
+    }
+
+    #[test]
+    fn a_rewind_is_seen_as_the_transcript_grows() {
+        use std::io::Write;
+        let (_dir, path) = written(&[
+            prompt("1", None, "start"),
+            says("2", "1", "started"),
+            prompt("3", Some("2"), "wrong way"),
+        ]);
+        let mut tail = ConversationTail::new(false);
+        assert_eq!(read_conversation(&path, &mut tail).lines.len(), 3);
+        assert!(tail.rewound().is_empty());
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", prompt("4", Some("2"), "right way")).unwrap();
+        assert_eq!(read_conversation(&path, &mut tail).lines.len(), 1);
+        assert_eq!(tail.rewound(), Vec::from_iter(std::iter::once(2..3)));
+    }
+
+    #[test]
+    fn test_extract_conversation_missing_file_is_an_error() {
         let messages = extract_conversation(Path::new("/does/not/exist.jsonl"));
-        assert!(messages.is_empty());
+        assert!(messages.is_err());
     }
 
     #[test]

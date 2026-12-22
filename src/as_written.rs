@@ -173,10 +173,11 @@ fn line_around(file: &mut File, data: &[u8], lo: usize, pos: usize) -> std::io::
 
 /// The byte range of `piece.text` to search for: the hit and what's around
 /// it, as long as the transcript's JSON writes it verbatim (no quotes,
-/// backslashes or control chars, which it escapes).
+/// backslashes or control chars, which it escapes, nor what `parse_entry`
+/// put in place of half an emoji).
 fn needle(piece: &Piece) -> Option<(usize, usize)> {
     let text = &piece.text;
-    let verbatim = |c: char| c != '"' && c != '\\' && !c.is_control();
+    let verbatim = |c: char| c != '"' && c != '\\' && c != '\u{FFFD}' && !c.is_control();
     // Start from the hit, or its longest verbatim stretch when it has
     // escaped chars in it (`release "crates"`).
     let (hit_from, hit_to) = piece.hit;
@@ -250,7 +251,7 @@ fn chunks_outward(len: usize, at: f64, chunk: usize) -> Vec<(usize, usize)> {
 /// The transcript entry on `line`, searched for `piece`: the piece as
 /// written there, when the entry has it.
 fn in_line(line: &[u8], piece: &Piece) -> Option<Piece> {
-    let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let entry = crate::parser::parse_entry(line)?;
     let mut found = None;
     crate::parser::for_each_search_piece(&entry, &mut |text| {
         if found.is_none() {

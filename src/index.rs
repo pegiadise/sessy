@@ -28,17 +28,37 @@ use std::time::{Duration, Instant};
 /// Of `sessions.bin`. Bump it when `Cache` (or anything in it, `Scanner`
 /// included) changes, or what a scan finds: the next start reads everything
 /// again.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"sessyidx";
 const INDEX_FILE: &str = "sessions.bin";
 
 /// Encode an absolute directory path the way Claude Code names project dirs:
 /// every non-alphanumeric character becomes `-` (not just `/` — dots,
-/// underscores, spaces, and unicode too, e.g. `/a/.worktrees/x` → `-a--worktrees-x`).
+/// underscores, spaces, and unicode too, e.g. `/a/.worktrees/x` → `-a--worktrees-x`;
+/// two for a character that takes two UTF-16 units, as most emoji do).
 pub fn encode_project_path(path: &str) -> String {
-    path.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    out
+}
+
+/// Whether Claude Code keeps the sessions of directory `path` in the project
+/// folder `folder`. A long name is cut, with a hash of the whole path after it.
+pub fn is_project_folder(folder: &str, path: &str) -> bool {
+    const MAX: usize = 200;
+    let encoded = encode_project_path(path);
+    match encoded.get(..MAX) {
+        Some(start) if encoded.len() > MAX => {
+            folder.strip_prefix(start).is_some_and(|hash| hash.starts_with('-'))
+        }
+        _ => folder == encoded,
+    }
 }
 
 /// `~/.claude`, or `$CLAUDE_CONFIG_DIR` when Claude Code has been pointed at
@@ -61,13 +81,50 @@ pub fn claude_projects_dir() -> PathBuf {
 
 /// Whether a `.jsonl` file in a project dir is a resumable session. Old
 /// Claude Code versions wrote subagent transcripts (`agent-<id>.jsonl`) next
-/// to the sessions; those can't be resumed.
+/// to the sessions, and it sets a transcript that's in the way of another
+/// aside as `<id>.orphaned-<when>-<random>.jsonl`; neither can be resumed.
 fn is_session_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("jsonl")
         && !path
             .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.starts_with("agent-"))
+            .is_some_and(|s| s.starts_with("agent-") || s.contains(".orphaned-"))
+}
+
+/// Where the index of the current config directory is kept: the cache folder
+/// itself for `~/.claude`, a folder of its own in there for any other, so
+/// two of them don't throw each other's out.
+fn index_dir() -> PathBuf {
+    let base = cache_dir();
+    remove_indexes_of_gone_folders(&base);
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    let config = real(claude_config_dir());
+    if dirs::home_dir().is_none_or(|home| real(home.join(".claude")) == config) {
+        return base;
+    }
+    let config = config.to_string_lossy();
+    let dir = base.join(format!("{}{:016x}", OTHER_CONFIG, fnv(config.as_bytes())));
+    crate::cache_dir::create_private_dir(&dir);
+    let _ = write_private(&dir.join(CONFIG_PATH), config.as_bytes());
+    dir
+}
+
+/// Start of the name of another config directory's index folder, and the
+/// file in there saying which directory that is.
+const OTHER_CONFIG: &str = "config-";
+const CONFIG_PATH: &str = "path";
+
+/// What a config directory that's no longer there said goes with it.
+fn remove_indexes_of_gone_folders(base: &Path) {
+    for dir in fs::read_dir(base).into_iter().flatten().flatten() {
+        if !dir.file_name().to_string_lossy().starts_with(OTHER_CONFIG) {
+            continue;
+        }
+        let gone = fs::read_to_string(dir.path().join(CONFIG_PATH)).is_ok_and(|p| !Path::new(&p).exists());
+        if gone {
+            let _ = fs::remove_dir_all(dir.path());
+        }
+    }
 }
 
 /// How far one transcript file has been read.
@@ -140,7 +197,9 @@ impl Entry {
     fn session(&self, home: &str) -> Option<SessionMeta> {
         let scan = self.scanner.result()?;
         let id = self.path.file_stem()?.to_str()?.to_string();
-        let project = crate::session::extract_project_name(&scan.head.cwd, home);
+        let folder = self.path.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+        let cwd = self.scanner.directory(folder.unwrap_or_default()).to_string();
+        let project = crate::session::extract_project_name(&cwd, home);
         let (last_message, last_timestamp, rename) = scan
             .tail
             .map(|t| (t.last_human_message, t.last_timestamp, t.rename))
@@ -176,7 +235,7 @@ impl Entry {
             timestamp,
             file_size: self.own.size,
             file_path: self.path.clone(),
-            cwd: scan.head.cwd,
+            cwd,
             message_count: scan.message_count,
             tickets: scan.tickets,
             permission_mode: scan.permission_mode,
@@ -262,17 +321,18 @@ fn new_text_id() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 40)
 }
 
-/// Hash (FNV-1a) of the (up to) 4 KB before byte `at`.
+/// FNV-1a.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h: u64, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+/// Hash of the (up to) 4 KB before byte `at`.
 fn tail_check(file: &mut File, at: u64) -> Option<u64> {
     let from = at.saturating_sub(4096);
     file.seek(SeekFrom::Start(from)).ok()?;
     let mut buf = Vec::with_capacity(4096);
     file.take(at - from).read_to_end(&mut buf).ok()?;
-    (buf.len() as u64 == at - from).then(|| {
-        buf.iter().fold(0xcbf29ce484222325, |h: u64, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        })
-    })
+    (buf.len() as u64 == at - from).then(|| fnv(&buf))
 }
 
 /// How far the index is, for whoever shows it.
@@ -317,7 +377,7 @@ pub struct Index {
 
 impl Default for Index {
     fn default() -> Self {
-        Self { projects: claude_projects_dir(), cache: cache_dir(), batch: 8 << 20, save_every: Duration::from_secs(3) }
+        Self { projects: claude_projects_dir(), cache: index_dir(), batch: 8 << 20, save_every: Duration::from_secs(3) }
     }
 }
 
@@ -353,10 +413,11 @@ impl Index {
         stop: &AtomicBool,
         publish: &mut dyn FnMut(Update),
     ) {
-        let _lock = lock_cache(&self.cache, progress);
-        let Some(files) = self.files() else {
-            // No (readable) projects folder: nothing to list, and nothing to
-            // save either; an empty index would throw the cache away.
+        let lock = lock_cache(&self.cache, progress);
+        let files = self.files().or_else(|| self.projects_removed().then(Vec::new));
+        let Some(files) = files else {
+            // The projects folder can't be read: nothing to list, and nothing
+            // to save either; an empty index would throw the cache away.
             publish(Update {
                 sessions: Vec::new(),
                 text: TextCache::default(),
@@ -365,7 +426,7 @@ impl Index {
             });
             return;
         };
-        let mut run = Run::start(self, rebuild);
+        let mut run = Run::start(self, rebuild, lock.as_ref().err());
         let jobs = run.plan(files);
         progress.total.store(jobs.iter().map(|j| j.bytes).sum(), Ordering::Relaxed);
         run.read(&jobs, progress, stop, publish);
@@ -377,15 +438,34 @@ impl Index {
         publish(run.update(true));
     }
 
+    /// The projects folder is gone from a Claude folder that's still there:
+    /// every transcript was removed, and what they said goes from the cache
+    /// too. (Not when it can't be reached: another disk, permissions.)
+    fn projects_removed(&self) -> bool {
+        fs::symlink_metadata(&self.projects).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && self.projects.parent().is_some_and(Path::is_dir)
+    }
+
     /// Every session's transcript, newest first, with its subagents'.
     /// `None` without a projects folder.
     fn files(&self) -> Option<Vec<Found>> {
+        // Links to folders elsewhere count too, unless what they lead to is
+        // listed already.
+        let mut projects: Vec<(bool, PathBuf)> = fs::read_dir(&self.projects)
+            .ok()?
+            .flatten()
+            .map(|p| (p.file_type().is_ok_and(|t| t.is_symlink()), p.path()))
+            .filter(|(linked, path)| !linked || path.is_dir())
+            .collect();
+        projects.sort();
+        let any_linked = projects.iter().any(|(linked, _)| *linked);
+        let mut listed = std::collections::HashSet::new();
         let mut paths: Vec<PathBuf> = Vec::new();
-        for project in fs::read_dir(&self.projects).ok()?.flatten() {
-            if !project.file_type().is_ok_and(|t| t.is_dir()) {
+        for (_, project) in projects {
+            if any_linked && !fs::canonicalize(&project).is_ok_and(|real| listed.insert(real)) {
                 continue;
             }
-            if let Ok(files) = fs::read_dir(project.path()) {
+            if let Ok(files) = fs::read_dir(project) {
                 // (The cache can't hold a path that isn't text.)
                 paths.extend(
                     files
@@ -468,8 +548,14 @@ struct Run {
 }
 
 impl Run {
-    fn start(index: &Index, rebuild: bool) -> Self {
+    /// `no_lock`: why the cache isn't this instance's to write.
+    fn start(index: &Index, rebuild: bool, no_lock: Option<&std::io::Error>) -> Self {
         let dir = index.cache.clone();
+        let (batch, save_every) = (index.batch, index.save_every);
+        if let Some(e) = no_lock {
+            let cache = Cache::read(&dir).filter(|_| !rebuild).unwrap_or_default();
+            return Self { dir, batch, save_every, cache, writer: None, error: Some(e.to_string()), changed: true };
+        }
         let known = (!rebuild).then(|| Cache::read(&dir)).flatten().and_then(|cache| {
             let path = text_path(&dir, cache.text_id);
             let whole = fs::metadata(&path).is_ok_and(|m| m.len() >= cache.text_len);
@@ -487,7 +573,6 @@ impl Run {
                 }
             }
         };
-        let (batch, save_every) = (index.batch, index.save_every);
         Self { dir, batch, save_every, cache, writer, error, changed }
     }
 
@@ -721,6 +806,10 @@ impl Run {
     /// Copy the text in use to a new file, without the gaps.
     fn compact(&mut self) -> std::io::Result<()> {
         let old = TextCache::open(&text_path(&self.dir, self.cache.text_id));
+        // Not readable just now: copying would lose all of it.
+        if old.len() < self.writer.as_ref().map_or(0, TextWriter::end) {
+            return Err(std::io::Error::other("the text can't be read"));
+        }
         let text_id = new_text_id();
         let path = text_path(&self.dir, text_id);
         let copy = || -> std::io::Result<(TextWriter, Vec<Vec<Span>>)> {
@@ -955,46 +1044,62 @@ impl Indexer {
 }
 
 /// Held while one sessy instance brings the cache up to date, so two never
-/// write to it at once. Released when dropped. Best effort: when there can't
-/// be a lock (no cache dir) instances simply don't wait for each other.
+/// write to it at once. Released when dropped.
 struct CacheLock {
-    _file: Option<File>,
+    _file: File,
 }
 
+/// The file system has no locks (some network ones): then instances simply
+/// don't wait for each other.
 #[cfg(unix)]
-fn lock_cache(dir: &Path, progress: &Progress) -> CacheLock {
+fn unsupported(e: &std::io::Error) -> bool {
+    let codes = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOLCK, libc::ENOSYS, libc::EINVAL];
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// Wait for the lock. An error when there can't be one, and then the cache
+/// isn't written: it may be another instance's right now.
+#[cfg(unix)]
+fn lock_cache(dir: &Path, progress: &Progress) -> std::io::Result<CacheLock> {
     use std::os::unix::io::AsRawFd;
-    let file = lock_file().open(dir.join("index.lock")).ok();
-    if let Some(f) = &file {
-        // SAFETY: flock on a descriptor that's open for as long as the lock.
-        unsafe {
-            if libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
-                progress.waiting.store(true, Ordering::Relaxed);
-                libc::flock(f.as_raw_fd(), libc::LOCK_EX);
-                progress.waiting.store(false, Ordering::Relaxed);
-            }
+    let file = lock_file().open(dir.join("index.lock"))?;
+    // SAFETY: flock on a descriptor that's open for as long as the lock.
+    let flock = |how| match unsafe { libc::flock(file.as_raw_fd(), how) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    let mut locked = flock(libc::LOCK_EX | libc::LOCK_NB);
+    if locked.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) {
+        progress.waiting.store(true, Ordering::Relaxed);
+        locked = flock(libc::LOCK_EX);
+        while locked.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted) {
+            locked = flock(libc::LOCK_EX);
         }
+        progress.waiting.store(false, Ordering::Relaxed);
     }
-    CacheLock { _file: file }
+    match locked {
+        Err(e) if !unsupported(&e) => Err(e),
+        _ => Ok(CacheLock { _file: file }),
+    }
 }
 
 /// Windows lets one instance at a time have the file open.
 #[cfg(windows)]
-fn lock_cache(dir: &Path, progress: &Progress) -> CacheLock {
+fn lock_cache(dir: &Path, progress: &Progress) -> std::io::Result<CacheLock> {
     use std::os::windows::fs::OpenOptionsExt;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let file = loop {
         match lock_file().share_mode(0).open(dir.join("index.lock")) {
-            Ok(file) => break Some(file),
+            Ok(file) => break Ok(CacheLock { _file: file }),
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
                 progress.waiting.store(true, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => break None,
+            Err(e) => break Err(e),
         }
     };
     progress.waiting.store(false, Ordering::Relaxed);
-    CacheLock { _file: file }
+    file
 }
 
 fn lock_file() -> fs::OpenOptions {
@@ -1255,7 +1360,7 @@ mod tests {
         place.write("a", &(turn("old start") + &turn("old end")));
         place.refresh();
         append(&place.transcript("a"), &turn("more"));
-        let mut run = Run::start(&place.index, false);
+        let mut run = Run::start(&place.index, false, None);
         let jobs = run.plan(place.index.files().unwrap());
         assert!(jobs[0].from > 0, "to be read on");
         let new: String = (0..20).map(|i| turn(&format!("new {}", i))).collect();
@@ -1398,11 +1503,99 @@ mod tests {
         let place = Place::new();
         place.write("a", &turn("alpha"));
         place.refresh();
-        let away = place.index.projects.with_extension("away");
-        fs::rename(&place.index.projects, &away).unwrap();
-        assert!(place.refresh().sessions.is_empty());
-        fs::rename(&away, &place.index.projects).unwrap();
+        // The whole Claude folder isn't there: say, on a disk that's away.
+        let mut index = place.index.clone();
+        index.projects = place._dir.path().join("disk/projects");
+        let mut last = None;
+        index.refresh(false, &Progress::default(), &AtomicBool::new(false), &mut |u| last = Some(u));
+        assert!(last.unwrap().sessions.is_empty());
         assert_eq!(own_text(&place.index.cached().unwrap(), "a"), "alpha\n");
+        // Only the projects are gone: they were removed, and what they said
+        // isn't kept.
+        fs::remove_dir_all(&place.index.projects).unwrap();
+        assert!(place.refresh().sessions.is_empty());
+        let cached: Vec<u8> = place.cached("").iter().flat_map(|f| fs::read(f).unwrap()).collect();
+        assert!(!cached.windows(5).any(|w| w == b"alpha"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_folders_are_read_once() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        let elsewhere = place._dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("b.jsonl"), turn("beta")).unwrap();
+        let link = |to: &Path, name: &str| std::os::unix::fs::symlink(to, place.index.projects.join(name)).unwrap();
+        link(&elsewhere, "-linked");
+        link(&elsewhere, "-linked-again");
+        link(&place.project, "-a-link-to-one-here");
+        link(Path::new("nowhere"), "-broken");
+        let u = place.refresh();
+        let mut ids: Vec<&str> = u.sessions.iter().map(|s| s.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(session(&u, "a").file_path, place.transcript("a"), "where it really is");
+    }
+
+    #[test]
+    fn transcripts_set_aside_arent_sessions() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        place.write("a.orphaned-1794308400000-1f2e3d", &turn("alpha before"));
+        assert_eq!(place.refresh().sessions.len(), 1);
+    }
+
+    #[test]
+    fn a_moved_session_is_listed_where_it_is_now() {
+        let place = Place::new();
+        let api = turn("alpha").replace("/work/app", "/work/api");
+        let moved = "{\"type\":\"relocated\",\"relocatedCwd\":\"/work/app\"}\n";
+        place.write("a", &(api + moved));
+        assert_eq!(session(&place.refresh(), "a").cwd, "/work/app");
+    }
+
+    #[test]
+    fn without_a_lock_the_cache_is_only_read() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        place.refresh();
+        // Nothing can be opened there as a file.
+        fs::remove_file(place.index.cache.join("index.lock")).unwrap();
+        fs::create_dir(place.index.cache.join("index.lock")).unwrap();
+        let before = fs::read(place.index.cache.join(INDEX_FILE)).unwrap();
+        place.write("b", &turn("beta"));
+        let mut last = None;
+        place.index.refresh(false, &Progress::default(), &AtomicBool::new(false), &mut |u| last = Some(u));
+        let u = last.unwrap();
+        assert!(u.finished && u.error.is_some(), "and it says so");
+        assert_eq!(u.sessions.len(), 2, "both are listed");
+        assert_eq!(fs::read(place.index.cache.join(INDEX_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn compacting_doesnt_lose_text_it_cant_read() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        place.write("b", &turn("beta"));
+        place.refresh();
+        let mut run = Run::start(&place.index, false, None);
+        fs::write(&place.cached("search-")[0], "").unwrap();
+        assert!(run.compact().is_err());
+    }
+
+    #[test]
+    fn indexes_of_config_folders_that_are_gone_go_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, gone) = (dir.path().join("config-1"), dir.path().join("config-2"));
+        let other = dir.path().join("trash");
+        for folder in [&kept, &gone, &other] {
+            fs::create_dir(folder).unwrap();
+        }
+        fs::write(kept.join(CONFIG_PATH), dir.path().to_str().unwrap()).unwrap();
+        fs::write(gone.join(CONFIG_PATH), dir.path().join("no-longer").to_str().unwrap()).unwrap();
+        remove_indexes_of_gone_folders(dir.path());
+        assert!(kept.exists() && other.exists() && !gone.exists());
     }
 
     #[test]
@@ -1480,6 +1673,14 @@ mod tests {
         );
         assert_eq!(encode_project_path("/srv/my_app.v2"), "-srv-my-app-v2");
         assert_eq!(encode_project_path("/home/ρώτα με"), "-home--------");
+        // An emoji is two of what JavaScript counts.
+        assert_eq!(encode_project_path("/w/🐢x"), "-w---x");
+        assert!(is_project_folder("-srv-my-app-v2", "/srv/my_app.v2"));
+        assert!(!is_project_folder("-srv-my-app", "/srv/my_app.v2"));
+        let long = format!("/srv/{}", "x".repeat(300));
+        let cut = &encode_project_path(&long)[..200];
+        assert!(is_project_folder(&format!("{}-k3j2h1", cut), &long));
+        assert!(!is_project_folder(cut, "/srv/x"));
     }
 
     #[test]

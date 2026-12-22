@@ -61,10 +61,13 @@ fn collect(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<SubagentFile>) 
         if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(meta) = e.metadata() else {
+        // (Opening a pipe would wait forever.)
+        let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) else {
             continue;
         };
         let description = fs::metadata(path.with_extension("meta.json"))
+            .ok()
+            .filter(|m| m.is_file())
             .map_or(0, |m| (m.len() as i64).wrapping_mul(0x100000001b3) ^ mtime_nanos(&m));
         out.push(SubagentFile {
             name,
@@ -80,6 +83,9 @@ fn collect(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<SubagentFile>) 
 /// one line; empty when there's none.
 pub fn description(transcript: &Path) -> String {
     let meta = transcript.with_extension("meta.json");
+    if !fs::metadata(&meta).is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
     fs::read_to_string(meta)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -111,6 +117,23 @@ mod tests {
         assert_eq!(description(&files[0].path), "Check the Locks");
         assert_eq!(description(&files[1].path), "");
         assert!(files[0].meta != 0 && files[1].meta == 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_among_them_isnt_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("s1/subagents");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("agent-a.jsonl"), "{}\n").unwrap();
+        for name in ["agent-b.jsonl", "agent-a.meta.json"] {
+            let path = std::ffi::CString::new(sub.join(name).to_str().unwrap()).unwrap();
+            // SAFETY: a valid path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let files = list(&dir.path().join("s1.jsonl"));
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].meta, description(&files[0].path)), (0, String::new()));
     }
 
     #[test]

@@ -1,10 +1,8 @@
-use sessy::{app, bookmarks, config, index, live, preview, session, trash, ui};
+use sessy::{app, bookmarks, config, index, live, preview, screen, session, trash, ui};
 use app::{App, AppAction, Focus, Scope, ViewMode};
 use clap::Parser;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
-    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -69,10 +67,15 @@ fn main() -> io::Result<()> {
             && since.is_none_or(|t| s.timestamp >= t)
     };
 
+    let pins_moved = bookmarks::move_from_cache();
     let index = index::Index::default();
     // Purge: delete tiny old sessions. Runs after the CLI filters so
     // `--project X --purge` only touches that project's sessions.
     if cli.purge {
+        if let Err(e) = pins_moved {
+            eprintln!("sessy: not purging, as pinned sessions could be deleted: {}", e);
+            std::process::exit(1);
+        }
         let mut sessions = read_index(&index, cli.rebuild_index);
         sessions.retain(&wanted);
         return run_purge(&sessions, &index);
@@ -90,15 +93,15 @@ fn main() -> io::Result<()> {
         first.map(|u| (u.sessions, u.text, u.error)).unwrap_or_default();
     sessions.retain(&wanted);
 
-    // Load bookmarks
-    let bookmarks = bookmarks::load_bookmarks();
+    let pins_file = bookmarks::bookmarks_path();
+    let (pins, pins_problem) = bookmarks::load(&pins_file);
 
     // Run TUI
     let (cfg, cfg_warning) = config::load();
-    let mut app = App::new(sessions, cli.print, bookmarks, tc);
-    app.bookmarks_file = Some(bookmarks::bookmarks_path());
+    let mut app = App::new(sessions, cli.print, pins, tc);
+    app.bookmarks_file = Some(pins_file);
     app.trash_dir = Some(trash::trash_dir());
-    trash::prune(&trash::trash_dir());
+    trash::prune();
     app.live_dir = Some(live::sessions_dir());
     app.enable_as_written();
     app.refresh_live();
@@ -112,6 +115,9 @@ fn main() -> io::Result<()> {
     } else {
         Scope::Current
     };
+    let flag = |name: &str, value: &Option<String>| value.as_ref().map(|v| format!("{} {}", name, v));
+    let only = [flag("--project", &cli.project), flag("--recent", &cli.recent)];
+    app.only = only.into_iter().flatten().collect::<Vec<_>>().join(" ");
     app.sort_mode = cfg.sort_mode();
     app.show_tools = cfg.show_tool_activity;
     app.enter_yolo = cfg.enter_is_yolo();
@@ -122,10 +128,15 @@ fn main() -> io::Result<()> {
     if had_cache || !indexer.running() {
         app.widen_scope_if_empty();
     }
-    let warnings: Vec<String> =
-        index_error.map(|e| index_error_status(&e)).into_iter().chain(cfg_warning).collect();
+    let warnings: Vec<String> = pins_moved
+        .err()
+        .into_iter()
+        .chain(pins_problem)
+        .chain(index_error.map(|e| index_error_status(&e)))
+        .chain(cfg_warning)
+        .collect();
     if !warnings.is_empty() {
-        app.set_status(warnings.join(" · "));
+        app.notice = Some(warnings.join(" · "));
     } else if upgraded && !cfg.enter_is_set {
         app.set_status(
             "New: Enter resumes with normal permissions, L skips them (config: enter = \"yolo\")".to_string(),
@@ -138,33 +149,23 @@ fn main() -> io::Result<()> {
     // In --print mode stdout is typically captured by a command substitution
     // (`claude --resume $(sessy --print)`), so the TUI must render on stderr,
     // keeping stdout clean for the selected session ID.
-    let result = if cli.print {
-        run_tui_on_stderr(&mut app, &mut feed)
-    } else {
-        let mut terminal = ratatui::init();
-        restore_terminal_on_panic(false);
-        // Kitty keyboard protocol: without it, terminals send legacy codes in
-        // which Cmd/Alt+Backspace are indistinguishable from plain Backspace
-        // (or never delivered), so the modifier-aware search-input bindings
-        // can't fire. Push after entering the alternate screen (the flag stack
-        // is per-screen), pop before leaving it.
-        let kbd_enhanced = push_keyboard_enhancement(&mut io::stdout());
-        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste);
-        if app.mouse {
-            let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
+    let screen = screen::Screen { on_stderr: cli.print, mouse: app.mouse };
+    let signals = screen::Signals::watch();
+    let mut terminal = match screen.open() {
+        Ok(terminal) => terminal,
+        Err(e) => {
+            eprintln!("sessy: {}", e);
+            std::process::exit(1);
         }
-        let result = run_event_loop(&mut terminal, &mut app, &mut feed);
-        if app.mouse {
-            let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
-        }
-        let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
-        pop_keyboard_enhancement(&mut io::stdout(), kbd_enhanced);
-        ratatui::restore();
-        result
     };
+    let result = run_event_loop(&mut terminal, &mut app, &mut feed, &screen, &signals);
+    screen.leave();
     // Closed while still reading: keep what's read for next time.
     if feed.indexer.running() {
         feed.indexer.stop(Duration::from_millis(500));
+    }
+    if let Some(signal) = signals.end() {
+        screen::Signals::die(signal);
     }
     result?;
 
@@ -302,91 +303,6 @@ fn discard_type_ahead() {
     }
 }
 
-/// Set up and tear down a terminal on stderr (mirror of `ratatui::init()`/
-/// `restore()`, which are hardwired to stdout).
-fn run_tui_on_stderr(app: &mut App, feed: &mut IndexFeed) -> io::Result<()> {
-    use crossterm::cursor::Show;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
-
-    enable_raw_mode()?;
-    if let Err(e) = crossterm::execute!(io::stderr(), EnterAlternateScreen) {
-        let _ = disable_raw_mode();
-        return Err(e);
-    }
-    restore_terminal_on_panic(true);
-    let kbd_enhanced = push_keyboard_enhancement(&mut io::stderr());
-    let _ = crossterm::execute!(io::stderr(), EnableBracketedPaste);
-    if app.mouse {
-        let _ = crossterm::execute!(io::stderr(), EnableMouseCapture);
-    }
-    let result = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stderr()))
-        .and_then(|mut terminal| run_event_loop(&mut terminal, app, feed));
-    if app.mouse {
-        let _ = crossterm::execute!(io::stderr(), DisableMouseCapture);
-    }
-    let _ = crossterm::execute!(io::stderr(), DisableBracketedPaste);
-    pop_keyboard_enhancement(&mut io::stderr(), kbd_enhanced);
-    let _ = crossterm::execute!(io::stderr(), LeaveAlternateScreen, Show);
-    let _ = disable_raw_mode();
-    result
-}
-
-/// If sessy panics, switch off the terminal modes it turned on before the
-/// panic message prints; otherwise the shell is left reporting every mouse
-/// move (and, for the stderr TUI, in raw mode on the alternate screen).
-/// Chains to the previous hook (ratatui's restores the stdout TUI).
-fn restore_terminal_on_panic(on_stderr: bool) {
-    use crossterm::cursor::Show;
-    use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // A background worker's panic is caught there (the preview shows
-        // nothing, a match line stays lowercase); the TUI carries on, so
-        // leave the terminal, and the screen, alone.
-        if std::thread::current().name() != Some("main") {
-            return;
-        }
-        if on_stderr {
-            let _ = crossterm::execute!(
-                io::stderr(),
-                DisableMouseCapture,
-                DisableBracketedPaste,
-                LeaveAlternateScreen,
-                Show
-            );
-            let _ = disable_raw_mode();
-        } else {
-            let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
-        }
-        previous(info);
-    }));
-}
-
-/// Ask for the kitty keyboard protocol, so modifier combinations like
-/// Cmd+Backspace and Alt+Backspace reach the app. Returns whether it was
-/// asked for.
-///
-/// Terminals without it ignore the request, so it's sent without checking
-/// first: the check waits two seconds for a terminal that doesn't answer,
-/// and (with stdout captured by `$(sessy --print)`) puts its question in
-/// front of the session ID. Windows consoles don't take it at all.
-fn push_keyboard_enhancement<W: io::Write>(out: &mut W) -> bool {
-    cfg!(unix)
-        && crossterm::execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok()
-}
-
-fn pop_keyboard_enhancement<W: io::Write>(out: &mut W, pushed: bool) {
-    if pushed {
-        let _ = crossterm::execute!(out, PopKeyboardEnhancementFlags);
-    }
-}
-
 /// `--purge` deletes sessions smaller than this, subagents and tool output
 /// included.
 const PURGE_SIZE: u64 = 15 * 1024;
@@ -425,11 +341,17 @@ fn dir_size(dir: &std::path::Path) -> u64 {
 fn purge_pins() -> std::collections::HashSet<String> {
     bookmarks::load_strict(&bookmarks::bookmarks_path()).unwrap_or_else(|e| {
         eprintln!(
-            "sessy: {}. Not purging: pinned sessions could be deleted. (Starting sessy once sets a damaged file aside.)",
+            "sessy: not purging, as pinned sessions could be deleted: {}",
             e
         );
         std::process::exit(1);
     })
+}
+
+/// Text from a transcript, for printing: a directory can be named anything,
+/// escape codes for the terminal included.
+fn printable(s: &str) -> String {
+    sessy::parser::sanitize_line(s)
 }
 
 fn run_purge(sessions: &[session::SessionMeta], index: &index::Index) -> io::Result<()> {
@@ -458,7 +380,7 @@ fn run_purge(sessions: &[session::SessionMeta], index: &index::Index) -> io::Res
     per_project.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let projects: Vec<String> = per_project
         .iter()
-        .map(|(p, n)| format!("{} in {}", n, if p.is_empty() { "(no project)" } else { p }))
+        .map(|(p, n)| format!("{} in {}", n, if p.is_empty() { "(no project)".into() } else { printable(p) }))
         .collect();
     if cfg!(windows) {
         println!("Close Claude Code first: on Windows sessy can't tell which sessions are open.");
@@ -528,12 +450,12 @@ fn handle_post_tui_action(app: &App) -> i32 {
                 } else {
                     eprintln!(
                         "sessy: {} no longer exists; resuming from the current directory",
-                        session.cwd
+                        printable(&session.cwd)
                     );
                 }
             }
             let mut cmd = std::process::Command::new("claude");
-            cmd.arg("--resume").arg(&session.id);
+            cmd.arg("--resume").arg(session.resume_as());
             let yolo = match app.action {
                 AppAction::LaunchDangerously(_) => true,
                 // A fork follows what Enter does.
@@ -577,10 +499,12 @@ fn handle_post_tui_action(app: &App) -> i32 {
     }
 }
 
-fn run_event_loop<B: ratatui::backend::Backend<Error = io::Error>>(
-    terminal: &mut ratatui::Terminal<B>,
+fn run_event_loop(
+    terminal: &mut screen::Terminal,
     app: &mut App,
     feed: &mut IndexFeed,
+    screen: &screen::Screen,
+    signals: &screen::Signals,
 ) -> io::Result<()> {
     preview::request_preview(app);
 
@@ -589,6 +513,10 @@ fn run_event_loop<B: ratatui::backend::Backend<Error = io::Error>>(
     let mut last_live_scan = Instant::now();
     let mut last_follow = Instant::now();
     loop {
+        if signals.end().is_some() {
+            break;
+        }
+        dirty |= signals.stop_if_asked(screen, terminal)?;
         dirty |= feed.follow(app);
         // Sessions opening and closing elsewhere; a handful of tiny files.
         if last_live_scan.elapsed() >= Duration::from_secs(2) {
@@ -765,7 +693,7 @@ fn coalesce_typed_pastes(events: Vec<Event>) -> Vec<Event> {
         };
         let chars: Vec<char> = text.chars().collect();
         let held_down = chars.iter().all(|&c| c == chars[0]);
-        let moving = chars.iter().all(|c| "jkgGnN[] \t".contains(*c));
+        let moving = chars.iter().all(|&c| "jkgGnN[] \t".contains(latin_key(c)));
         let long_enough = chars.len() >= MIN || (enter.is_some() && chars.len() >= 2);
         if long_enough && !held_down && !moving {
             out.push(Event::Paste(text));
@@ -777,7 +705,47 @@ fn coalesce_typed_pastes(events: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// The key that's in the same place on a US keyboard, for the letters of a
+/// Greek or Russian one: commands are bound to keys, and `δ` is on `d`.
+fn latin_key(c: char) -> char {
+    const LAYOUTS: [(&str, &str); 2] = [
+        ("ςερτυθιοπασδφγηξκλζχψωβνμ", "wertyuiopasdfghjklzxcvbnm"),
+        ("йцукенгшщзхъфывапролдячсмить", "qwertyuiop[]asdfghjklzxcvbnm"),
+    ];
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    if lower.is_ascii() {
+        return c;
+    }
+    let at = |(theirs, latin): &(&str, &str)| latin.chars().nth(theirs.chars().position(|t| t == lower)?);
+    match LAYOUTS.iter().find_map(at) {
+        Some(latin) if c != lower => latin.to_ascii_uppercase(),
+        Some(latin) => latin,
+        None => c,
+    }
+}
+
+/// `key` as a command: what a Greek or Russian layout types is taken for the
+/// key it's on. Text for an input stays as typed.
+fn command_key(app: &App, mut key: KeyEvent) -> KeyEvent {
+    let asking = app.confirm_delete || app.confirm_resume.is_some() || app.show_help;
+    let typing = !asking && matches!(app.focus, Focus::Search | Focus::PreviewSearch | Focus::Rename);
+    if let KeyCode::Char(c) = key.code
+        && (!typing || has_command_modifier(&key))
+    {
+        key.code = KeyCode::Char(latin_key(c));
+    }
+    key
+}
+
+/// `y`, and not Ctrl+Y or Alt+Y: the answer to a prompt.
+fn is_yes(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('y' | 'Y')) && !has_command_modifier(key)
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) {
+    let key = command_key(app, key);
+    // It's been read by now.
+    app.notice = None;
     // Ctrl+C quits from anywhere, as in every other terminal program.
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         app.action = AppAction::Quit;
@@ -787,7 +755,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     // Delete confirmation: only an explicit `y`, once the prompt is on
     // screen, deletes.
     if app.confirm_delete {
-        if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+        if is_yes(&key) {
             app.confirm_delete_prompt();
             preview::request_preview(app);
         } else {
@@ -798,9 +766,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     // Resuming a session that's open elsewhere: only `y` goes ahead.
-    if let Some(action) = app.confirm_resume.take() {
-        if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) && app.prompt_seen {
-            app.action = action;
+    if app.confirm_resume.is_some() {
+        if is_yes(&key) {
+            app.confirm_resume_prompt();
+        } else {
+            app.confirm_resume = None;
         }
         return;
     }
@@ -1399,7 +1369,7 @@ mod tests {
         let none = std::collections::HashMap::new();
         assert!(purgeable(&s, &HashSet::new(), &none, 1_000_000));
         assert!(!purgeable(&s, &HashSet::from(["a".to_string()]), &none, 1_000_000), "pinned");
-        let open = live::LiveSession { pid: 1, busy: false };
+        let open = live::LiveSession { pid: 1, busy: false, background: false };
         let open = std::collections::HashMap::from([("a".to_string(), open)]);
         assert!(!purgeable(&s, &HashSet::new(), &open, 1_000_000), "open in Claude Code");
         assert!(!purgeable(&s, &HashSet::new(), &none, 2 * 86400 - 1), "active in the last two days");
@@ -1492,7 +1462,7 @@ mod tests {
     #[test]
     fn resuming_an_open_session_needs_a_y() {
         let mut app = app_with(&["a", "b"]);
-        app.live.insert("a".into(), sessy::live::LiveSession { pid: 7, busy: false });
+        app.live.insert("a".into(), sessy::live::LiveSession { pid: 7, busy: false, background: false });
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.action, AppAction::None);
         assert!(app.confirm_resume.is_some());
@@ -1602,10 +1572,80 @@ mod tests {
         assert_eq!(app.sessions.len(), 2, "nothing deleted");
         assert!(!app.confirm_delete);
 
-        app.live.insert("a".into(), sessy::live::LiveSession { pid: 7, busy: false });
+        app.live.insert("a".into(), sessy::live::LiveSession { pid: 7, busy: false, background: false });
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('y'));
         assert_eq!(app.action, AppAction::None, "nothing resumed");
+    }
+
+    #[test]
+    fn only_a_plain_y_confirms() {
+        let mut app = app_with(&["a", "b"]);
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+            press(&mut app, KeyCode::Char('d'));
+            app.prompt_seen = true;
+            handle_key(&mut app, key(KeyCode::Char('y'), modifiers));
+            assert_eq!((app.sessions.len(), app.confirm_delete), (2, false), "{:?}", modifiers);
+        }
+    }
+
+    #[test]
+    fn a_background_session_is_opened_not_started_twice() {
+        let mut app = app_with(&["a"]);
+        app.live.insert("a".into(), sessy::live::LiveSession { pid: 7, busy: true, background: true });
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.action, AppAction::Launch(0), "no question: `claude --resume` attaches");
+        app.action = AppAction::None;
+        press(&mut app, KeyCode::Char('L'));
+        assert_eq!(app.action, AppAction::None, "its permissions can't be changed on the way");
+        app.prompt_seen = true;
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.action, AppAction::Launch(0));
+    }
+
+    #[test]
+    fn commands_work_on_greek_and_russian_layouts() {
+        for (typed, key) in [('δ', 'd'), ('Δ', 'D'), ('ς', 'w'), ('Λ', 'L'), ('я', 'z'), ('Д', 'L'), ('х', '['), ('d', 'd'), ('é', 'é'), (';', ';')] {
+            assert_eq!(latin_key(typed), key, "{}", typed);
+        }
+        let mut app = app_with(&["a", "b", "c"]);
+        press(&mut app, KeyCode::Char('ξ'));
+        assert_eq!(app.selected, 1, "j");
+        press(&mut app, KeyCode::Char('δ'));
+        assert!(app.confirm_delete);
+        app.prompt_seen = true;
+        press(&mut app, KeyCode::Char('υ'));
+        assert!(app.active_status().is_some_and(|s| s.starts_with("Delete failed")), "y: there's no such file");
+        // Text stays text.
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('δ'));
+        assert_eq!(app.search_query.text(), "δ");
+        handle_key(&mut app, key(KeyCode::Char('ψ'), KeyModifiers::CONTROL));
+        assert_eq!(app.action, AppAction::Quit, "Ctrl+C");
+    }
+
+    #[test]
+    fn a_notice_goes_with_the_first_key() {
+        let mut app = app_with(&["a", "b"]);
+        app.notice = Some("Your pins file was damaged".into());
+        press(&mut app, KeyCode::Down);
+        assert_eq!((app.notice.as_ref(), app.selected), (None, 1), "and the key does its thing");
+    }
+
+    #[test]
+    fn unpinning_under_is_pinned_stays_in_place() {
+        let mut app = app_with(&["a", "b", "c", "d"]);
+        for id in ["a", "b", "c", "d"] {
+            app.bookmarks.insert(id.into());
+        }
+        app.search_query = "is:pinned".into();
+        app.apply_search();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let next = app.sessions[app.filtered_indices[3]].id.clone();
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(app.filtered_indices.len(), 3);
+        assert_eq!(app.selected_session().map(|s| s.id.clone()), Some(next), "the row that moved up");
     }
 
     #[test]
@@ -1613,7 +1653,7 @@ mod tests {
         // `is:open` lists a, b, c; the prompt is for b, which then closes.
         let mut app = app_with(&["a", "b", "c"]);
         for id in ["a", "b", "c"] {
-            app.live.insert(id.into(), sessy::live::LiveSession { pid: 7, busy: false });
+            app.live.insert(id.into(), sessy::live::LiveSession { pid: 7, busy: false, background: false });
         }
         app.search_query = "is:open".into();
         app.apply_search();
@@ -1739,7 +1779,7 @@ mod tests {
     #[test]
     fn double_click_on_an_open_session_asks_first() {
         let mut app = drawn(&["a"]);
-        app.live.insert("a".into(), sessy::live::LiveSession { pid: 1, busy: false });
+        app.live.insert("a".into(), sessy::live::LiveSession { pid: 1, busy: false, background: false });
         let y = app.list_rows[0].0;
         click(&mut app, 10, y);
         click(&mut app, 10, y);

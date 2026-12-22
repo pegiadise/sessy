@@ -44,7 +44,7 @@ impl Default for Config {
 
 impl Config {
     pub fn scope_is_all(&self) -> bool {
-        self.scope.eq_ignore_ascii_case("all")
+        self.scope.trim().eq_ignore_ascii_case("all")
     }
 
     /// Enter skips permission prompts only when the config says exactly
@@ -81,7 +81,7 @@ impl Config {
     }
 
     pub fn density(&self) -> Density {
-        if self.density.eq_ignore_ascii_case("compact") {
+        if self.density.trim().eq_ignore_ascii_case("compact") {
             Density::Compact
         } else {
             Density::Comfortable
@@ -89,7 +89,7 @@ impl Config {
     }
 
     pub fn sort_mode(&self) -> SortMode {
-        match self.sort.to_lowercase().as_str() {
+        match self.sort.trim().to_lowercase().as_str() {
             "size" => SortMode::Size,
             "duration" => SortMode::Duration,
             "messages" => SortMode::Messages,
@@ -237,6 +237,13 @@ mod tests {
             assert!(!c.enter_is_yolo(), "{:?} must not skip permissions", typo);
         }
         assert!(parse_config("enter = \" YOLO\"").enter_is_yolo());
+    }
+
+    #[test]
+    fn test_spaces_around_a_value_dont_change_it() {
+        let c = parse_config("scope = \"all \"\nsort = \" size\"\ndensity = \"compact \"\nheadless = \"show \"");
+        assert!(c.scope_is_all() && c.shows_headless());
+        assert_eq!((c.sort_mode(), c.density()), (SortMode::Size, Density::Compact));
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Single-line text input with a movable cursor, used by the search bars.
-//! The cursor is a byte offset into `text`, always on a char boundary.
+//! The cursor is a byte offset into `text`. It moves by what's seen as one
+//! character: an emoji made of several, a letter with its accents.
+
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Default, Clone)]
 pub struct TextInput {
@@ -16,8 +19,13 @@ impl TextInput {
         self.text.is_empty()
     }
 
-    /// Number of chars before the cursor — the cursor's column for rendering.
-    pub fn cursor_chars(&self) -> usize {
+    /// The text before the cursor, and after it.
+    pub fn around_cursor(&self) -> (&str, &str) {
+        self.text.split_at(self.cursor)
+    }
+
+    #[cfg(test)]
+    fn cursor_chars(&self) -> usize {
         self.text[..self.cursor].chars().count()
     }
 
@@ -48,16 +56,16 @@ impl TextInput {
 
     fn prev_boundary(&self) -> Option<usize> {
         self.text[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map(|(i, _)| i)
     }
 
     fn next_boundary(&self) -> Option<usize> {
         self.text[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map(|c| self.cursor + c.len_utf8())
+            .map(|g| self.cursor + g.len())
     }
 
     /// Start of the word before the cursor: skip whitespace, then the word.
@@ -107,14 +115,14 @@ impl TextInput {
 
     pub fn backspace(&mut self) {
         if let Some(i) = self.prev_boundary() {
-            self.text.remove(i);
+            self.text.replace_range(i..self.cursor, "");
             self.cursor = i;
         }
     }
 
     pub fn delete_forward(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
+        if let Some(i) = self.next_boundary() {
+            self.text.replace_range(self.cursor..i, "");
         }
     }
 
@@ -285,5 +293,17 @@ mod tests {
         assert_eq!(input.text(), "καλημέρ ");
         input.insert('ν');
         assert_eq!(input.text(), "καλημέρν ");
+    }
+
+    #[test]
+    fn an_emoji_of_several_chars_is_one_step() {
+        let mut input = TextInput::from("a👩‍💻⚠\u{fe0f}b");
+        input.move_left();
+        input.move_left();
+        assert_eq!(input.around_cursor(), ("a👩‍💻", "⚠\u{fe0f}b"));
+        input.backspace();
+        assert_eq!(input.text(), "a⚠\u{fe0f}b");
+        input.delete_forward();
+        assert_eq!(input.text(), "ab");
     }
 }

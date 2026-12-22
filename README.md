@@ -135,7 +135,7 @@ Each session shows three lines:
 - **Line 2**: Duration, file size with color-coded category, message count, linked PR, first message
 - **Line 3**: Last message you sent — where you left off. While searching, it shows where the search matched instead: `└ match: …the text around it…`, as it was written, with the words marked. When the words are far apart in the conversation, each gets its own piece (`… · …`); a hit only in a changed file's path shows `└ file:` and the path, and one in a subagent's work says which: `└ subagent "Review the auth PR": …`
 
-`●` marks a session that's open in a running Claude Code right now (yellow while Claude is working; macOS and Linux). Resuming one asks first: two Claude Code processes on one session interleave their turns. `F` (fork) never asks.
+`●` marks a session that's open in a running Claude Code right now (yellow while Claude is working; macOS and Linux). Resuming one asks first: two Claude Code processes on one session interleave their turns. `F` (fork) never asks. One running in the background is opened as it runs.
 
 Press `v` for compact rows (one line per session, about four times as many on screen), or set `density = "compact"`.
 
@@ -162,7 +162,7 @@ Press `t` to see a GitHub-style contribution heatmap of your Claude Code activit
 
 ## Preview Pane
 
-Scrollable conversation showing `USER:` and `ASST:` messages with their paragraphs and code intact. Claude Code's latest "while you were away" recap, when there is one, is pinned at the top. Sessions that span several days get a `── Tue Nov 10, 2026 ──` rule where each day starts. Sidechain (subagent) entries are filtered out. Loaded in the background with a 10-entry cache. The pane title shows the session's permission mode (`plan` / `accept` / `yolo`), skills it used, and linked PRs; the scroll position is on the right.
+Scrollable conversation showing `USER:` and `ASST:` messages with their paragraphs and code intact. Claude Code's latest "while you were away" recap, when there is one, is pinned at the top. Sessions that span several days get a `── Tue Nov 10, 2026 ──` rule where each day starts. What you took back in Claude Code (Esc twice, `/rewind`) is dimmed and marked off. Sidechain (subagent) entries are filtered out. Loaded in the background with a 10-entry cache. The pane title shows the session's permission mode (`plan` / `accept` / `yolo`), skills it used, and linked PRs; the scroll position is on the right.
 
 - Press `T` to fold tool-use activity into the preview (`TOOL:` lines summarising each Edit/Bash/etc. call).
 - Press `f` to list the files the session changed.
@@ -173,7 +173,7 @@ Scrollable conversation showing `USER:` and `ASST:` messages with their paragrap
 
 ## Export
 
-Press `e` to export the selected session as `<name>-<id>.md` in the current directory. Includes a metadata header (session ID, project, branch, PRs, duration, size) followed by the conversation.
+Press `e` to export the selected session as `<name>-<id>.md` in the current directory, readable only by you. Includes a metadata header (session ID, project, branch, PRs, duration, size) followed by the conversation.
 
 ## Config
 
@@ -195,7 +195,7 @@ A missing file means defaults. A value of the wrong type (`mouse = "yes"`) is na
 
 ## Delete and undo
 
-`d` then `y` deletes a session; `u` brings it back while sessy is still open. Deleted sessions are kept in sessy's cache folder (`trash/`) for 7 days before they're removed for good (when the trash can't take one, say on another disk, the status bar says it was deleted for good). `--purge` deletes permanently.
+`d` then `y` deletes a session; `u` brings it back while sessy is still open. Deleted sessions are kept in sessy's state folder (`trash/`) for 7 days before they're removed for good. When the trash can't take one (a full disk), nothing is deleted until you confirm deleting it for good. `--purge` deletes permanently.
 
 ## Performance
 
@@ -215,7 +215,7 @@ Both are cached in `~/.cache/sessy/` (`~/Library/Caches/sessy/` on macOS): the m
 
 Full conversations are only parsed when you open a preview. The search text is folded (lowercased, accents dropped); a match line looks its piece up in the transcript, in the background, to show it as written. "Last active" is the session's last timestamped entry, not the file's modification time (Claude Code appends bookkeeping long after a conversation ends).
 
-Pins are kept in `bookmarks.json` in the same folder.
+Pins (`bookmarks.json`) and deleted sessions (`trash/`) are kept in the state folder, which cleanup tools leave alone: `~/.local/state/sessy/` on Linux, `~/Library/Application Support/sessy/` on macOS, `%LOCALAPPDATA%\sessy\` on Windows.
 
 Live sessions come from the files Claude Code keeps for each running process in `~/.claude/sessions/`.
 

@@ -4,6 +4,44 @@ All notable changes to sessy. The format follows [Keep a Changelog](https://keep
 
 Each version's section doubles as its GitHub release notes (`scripts/release-notes.sh vX.Y.Z`).
 
+## [1.7.1] - 2026-12-22
+
+### Changed
+
+- Pins and deleted sessions are kept in `~/Library/Application Support/sessy` on macOS and `~/.local/state/sessy` on Linux instead of the cache folder, where any cleanup tool could remove them. Your pins are moved at the first start.
+- `claude --resume` gets the transcript's path instead of its ID when two project folders have a session with the same ID (a folder copied after a repo moved), so the one you picked is the one that opens.
+- Sessions running in the background are named so. Resuming one opens it as it runs, without the "open elsewhere" question; `L` says first that its permissions stay as they are.
+- What you took back in Claude Code (Esc twice, `/rewind`, a prompt cancelled and edited) is dimmed in the preview and marked off from the conversation. Exports say `(rewound)`.
+- When the trash can't take a session, nothing is deleted. sessy says so, and the next `d` on it asks to delete for good. A trash on another disk works.
+- The copied resume command always starts with `cd`, so it works from any directory. Over SSH the status bar says the text was sent to your terminal's clipboard, which not every terminal accepts.
+- Commands work with a Greek or Russian keyboard layout active.
+- `Ctrl+Y` and `Alt+Y` no longer answer a prompt: only `y` does.
+- The index is read again once after the upgrade.
+
+### Fixed
+
+- A message with half an emoji in it (Claude Code cuts long text that way) was missing from the preview, the search and exports.
+- A prompt was left out when the same words had been typed ahead earlier ("continue").
+- A damaged pins file was put aside without a word, and the next `--purge` took your pinned sessions for unpinned. sessy says so now, and `--purge` won't run until you've dealt with it. A pin that can't be saved is reported too.
+- Sessions moved with `/cd` were listed under, and resumed in, the directory they started in.
+- In a terminal of a few rows, prompts were off the screen, and `y` still confirmed them.
+- Searching for a long pasted text could freeze sessy for seconds.
+- sessy kept a processor busy after its terminal was closed when it wasn't told (`nohup`). Ended by a signal, it left the terminal in raw mode. Without a terminal it crashed; now it says it needs one.
+- A rename while Claude Code was writing a long entry could split that entry. It waits for the entry now. A rename on a full disk no longer leaves half a line behind.
+- Two Claude config folders (`CLAUDE_CONFIG_DIR`) threw each other's search cache out at every start. Each has its own now, removed when its folder is gone.
+- When all transcripts were removed at once, what they said stayed in the search cache.
+- Transcripts Claude Code had set aside (`….orphaned-….jsonl`) were listed as sessions.
+- Project folders that are links to somewhere else were skipped.
+- The words of nested tool input (the edits of a `MultiEdit`, a question's answers) weren't searched, nor were letters stored in parts (й, Hangul, kana, in macOS file names).
+- Exports could be read by other users of the computer, and exporting a transcript that can't be read made an empty file.
+- Escape codes in a directory's name reached the terminal.
+- With `NO_COLOR` set, search hits and the timeline's cursor couldn't be seen.
+- Deleting one of two copies of a session (same ID, two project folders) unpinned the other.
+- Unpinning a session under `is:pinned` jumped back to the top of the list.
+- The message count in the list counted new prompts twice while a session grew.
+- An empty list says which `--project` or `--recent` emptied it, and warnings at the start stay until a key is pressed.
+- On Windows, project names are short, as elsewhere.
+
 ## [1.7.0] - 2026-12-22
 
 ### Added
@@ -247,6 +285,7 @@ Covers 0.2.0 – 0.2.3.
 
 First release (0.1.0 – 0.1.10): a two-pane TUI to browse, search, preview, and resume Claude Code sessions.
 
+[1.7.1]: https://github.com/pegiadise/sessy/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/pegiadise/sessy/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/pegiadise/sessy/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/pegiadise/sessy/compare/v1.4.0...v1.5.0

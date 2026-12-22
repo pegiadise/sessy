@@ -5,8 +5,8 @@ use std::sync::mpsc;
 use std::thread;
 
 pub struct PreviewRequest {
-    pub session_id: String,
-    pub file_path: PathBuf,
+    /// The transcript.
+    pub path: PathBuf,
     pub include_tools: bool,
     /// Pinned to the top of the preview when non-empty.
     pub recap: String,
@@ -49,12 +49,12 @@ pub fn spawn_worker(results: mpsc::Sender<PreviewResult>) -> mpsc::Sender<Previe
 /// on that trips one adds nothing, and isn't tried again until it grows.
 fn failed(req: &PreviewRequest) -> PreviewResult {
     PreviewResult {
-        session_id: req.session_id.clone(),
+        path: req.path.clone(),
         lines: Vec::new(),
         message_count: 0,
         include_tools: req.include_tools,
         tail: req.more.clone().map(|mut tail| {
-            tail.seen = std::fs::metadata(&req.file_path).map_or(tail.seen, |m| m.len());
+            tail.seen = std::fs::metadata(&req.path).map_or(tail.seen, |m| m.len());
             tail
         }),
         more: req.more.as_ref().map(|tail| More { from: tail.scanned, first_rule: None }),
@@ -65,7 +65,7 @@ fn load(req: PreviewRequest) -> PreviewResult {
     let is_more = req.more.is_some();
     let mut tail = req.more.unwrap_or_else(|| ConversationTail::new(req.include_tools));
     let from = tail.scanned;
-    let read = read_conversation(&req.file_path, &mut tail);
+    let read = read_conversation(&req.path, &mut tail);
     let message_count = read
         .lines
         .iter()
@@ -73,15 +73,15 @@ fn load(req: PreviewRequest) -> PreviewResult {
         .count() as u32;
     let mut lines: Vec<(String, String, Speaker)> = Vec::with_capacity(read.lines.len() + 1);
     if !is_more && !req.recap.is_empty() {
-        let lower = crate::fold::fold(&req.recap);
+        let lower = crate::fold::fold_spaced(&req.recap);
         lines.push((req.recap, lower, Speaker::Recap));
     }
     lines.extend(read.lines.into_iter().map(|(speaker, text)| {
-        let lower = crate::fold::fold(&text);
+        let lower = crate::fold::fold_spaced(&text);
         (text, lower, speaker)
     }));
     PreviewResult {
-        session_id: req.session_id,
+        path: req.path,
         lines,
         message_count,
         include_tools: req.include_tools,
@@ -95,22 +95,22 @@ pub fn request_preview(app: &mut App) {
     let Some(session) = app.selected_session() else {
         app.preview_lines = Default::default();
         app.preview_search_matches.clear();
-        app.preview_session_id.clear();
+        app.preview_path.clear();
+        app.set_preview_tail(None);
         app.preview_loading = false;
         app.recompute_preview_offsets();
         return;
     };
 
     // Already shown or on its way. Anything that invalidates the lines (tool
-    // toggle, delete) clears `preview_session_id` to force a reload.
-    if app.preview_session_id == session.id {
+    // toggle, delete) clears `preview_path` to force a reload.
+    if app.preview_path == session.file_path {
         return;
     }
 
-    let session_id = session.id.clone();
+    let path = session.file_path.clone();
     let request = PreviewRequest {
-        session_id: session_id.clone(),
-        file_path: session.file_path.clone(),
+        path: path.clone(),
         include_tools: app.show_tools,
         recap: session.recap.clone(),
         more: None,
@@ -120,25 +120,26 @@ pub fn request_preview(app: &mut App) {
     // Loading a different session: a find-in-conversation query (and its
     // match indices and scroll position) belonged to the old conversation.
     // A reload of the same one (`T`) keeps them.
-    if app.preview_keep.as_ref().is_none_or(|k| k.session != session_id) {
+    if app.preview_keep.as_ref().is_none_or(|k| k.path != path) {
         app.preview_keep = None;
         app.preview_search_query.clear();
     }
     app.preview_scroll = 0;
 
-    if let Some(cached) = app.preview_cache.get(&session_id) {
+    if let Some(cached) = app.preview_cache.get(&path) {
+        let tail = cached.tail.clone();
         app.preview_lines = cached.lines.clone();
-        app.preview_tail = cached.tail.clone();
-        app.preview_session_id = session_id;
+        app.set_preview_tail(tail);
+        app.preview_path = path;
         app.preview_loading = false;
         app.preview_loaded();
         return;
     }
 
     app.preview_loading = true;
-    app.preview_session_id = session_id;
-    app.preview_tail = None;
+    app.preview_path = path;
     app.preview_lines = Default::default();
+    app.set_preview_tail(None);
     app.preview_search_matches.clear();
     app.recompute_preview_offsets();
     let _ = app.preview_req_tx.send(request);
@@ -157,25 +158,25 @@ pub fn check_preview_updates(app: &mut App) -> bool {
         if let Some(more) = result.more {
             // What's new in the session shown: added if it goes on from
             // where the lines shown end, dropped otherwise (it moved on).
-            let shown = app.preview_session_id == result.session_id && !app.preview_loading;
+            let shown = app.preview_path == result.path && !app.preview_loading;
             if shown {
                 app.preview_more_pending = false;
             }
             let goes_on = app.preview_tail.as_ref().is_some_and(|t| t.scanned == more.from);
             if let (true, true, Some(tail)) = (shown, goes_on, result.tail) {
-                changed |= app.append_preview(result.lines, more.first_rule, tail, result.message_count);
+                changed |= app.append_preview(result.lines, more.first_rule, tail);
             }
             continue;
         }
         let loaded_any = !result.lines.is_empty();
         let lines: crate::app::PreviewLines = std::sync::Arc::new(result.lines);
-        app.cache_preview(result.session_id.clone(), lines.clone(), result.tail.clone());
+        app.cache_preview(result.path.clone(), lines.clone(), result.tail.clone());
 
         // A second load of what's already shown (j then k over it queues
         // two) would reset where you are reading; the first one counts.
-        if app.preview_session_id == result.session_id && app.preview_loading {
+        if app.preview_path == result.path && app.preview_loading {
             app.preview_lines = lines;
-            app.preview_tail = result.tail;
+            app.set_preview_tail(result.tail);
             app.preview_loading = false;
             app.preview_loaded();
             changed = true;
@@ -184,7 +185,7 @@ pub fn check_preview_updates(app: &mut App) -> bool {
         if let Some(session) = app
             .sessions
             .iter_mut()
-            .find(|s| s.id == result.session_id)
+            .find(|s| s.file_path == result.path)
         {
             // (An empty result, from an unreadable transcript, says nothing.)
             if loaded_any && session.message_count != result.message_count {
@@ -205,7 +206,7 @@ pub fn follow_growth(app: &mut App) {
     let Some(tail) = &app.preview_tail else {
         return;
     };
-    if !app.sessions.iter().any(|s| s.id == app.preview_session_id) {
+    if !app.sessions.iter().any(|s| s.file_path == app.preview_path) {
         return;
     }
     // The file the lines shown came from; grown since it was last read (a
@@ -215,8 +216,7 @@ pub fn follow_growth(app: &mut App) {
         return;
     }
     let request = PreviewRequest {
-        session_id: app.preview_session_id.clone(),
-        file_path: tail.path.clone(),
+        path: tail.path.clone(),
         include_tools: tail.include_tools,
         recap: String::new(),
         more: Some(tail.clone()),
@@ -245,17 +245,16 @@ mod tests {
             .into_iter()
             .map(|(sp, t)| (t.clone(), t, sp))
             .collect();
-        app.preview_session_id = "a".into();
+        app.preview_path = path.clone();
         app.preview_lines = std::sync::Arc::new(lines);
-        app.cache_preview("a".into(), app.preview_lines.clone(), Some(tail.clone()));
+        app.cache_preview(path.clone(), app.preview_lines.clone(), Some(tail.clone()));
         app.preview_tail = Some(tail.clone());
         app.preview_more_pending = true;
         std::fs::write(&path, line("one") + &line("two") + &line("three")).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         app.preview_rx = rx;
         let req = PreviewRequest {
-            session_id: "a".into(),
-            file_path: path.clone(),
+            path: path.clone(),
             include_tools: false,
             recap: String::new(),
             more: Some(tail),
@@ -264,7 +263,7 @@ mod tests {
         assert!(!check_preview_updates(&mut app));
         assert!(!app.preview_more_pending, "following goes on");
         assert_eq!(app.preview_lines.len(), 2);
-        assert_eq!(app.preview_cache.get("a").map(|c| c.lines.len()), Some(2), "the cache isn't emptied");
+        assert_eq!(app.preview_cache.get(&path).map(|c| c.lines.len()), Some(2), "the cache isn't emptied");
         let len = std::fs::metadata(&path).unwrap().len();
         assert_eq!(app.preview_tail.as_ref().map(|t| t.seen), Some(len), "not retried until it grows again");
     }

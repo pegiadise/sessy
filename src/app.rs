@@ -185,14 +185,16 @@ const PREVIEW_CACHE_BYTES: usize = 256 << 20;
 
 /// Where to put the preview when its session's lines load again (`T`).
 pub struct PreviewKeep {
-    pub session: String,
+    /// Its transcript.
+    pub path: PathBuf,
     /// The message that was at the top, and how many before it were the
     /// same (a "continue" typed thirty times).
     pub top: Option<(String, Speaker, usize)>,
 }
 
 pub struct PreviewResult {
-    pub session_id: String,
+    /// The transcript.
+    pub path: PathBuf,
     pub lines: Vec<(String, String, Speaker)>,
     /// Messages you wrote among `lines`.
     pub message_count: u32,
@@ -233,11 +235,13 @@ pub struct App {
     pub enter_yolo: bool,
     pub preview_lines: PreviewLines,
     pub preview_loading: bool,
-    pub preview_session_id: String,
+    /// The transcript shown or loading, empty when none is (not its ID:
+    /// those repeat when a project folder is copied).
+    pub preview_path: PathBuf,
     pub preview_req_tx: mpsc::Sender<crate::preview::PreviewRequest>,
     pub preview_rx: mpsc::Receiver<PreviewResult>,
-    pub preview_cache: std::collections::HashMap<String, CachedPreview>,
-    pub preview_cache_order: VecDeque<String>,
+    pub preview_cache: HashMap<PathBuf, CachedPreview>,
+    pub preview_cache_order: VecDeque<PathBuf>,
     pub confirm_delete: bool,
     /// The session an open delete prompt or rename is for, by transcript
     /// (IDs can repeat: a project folder copied after a repo moved). Checked
@@ -247,6 +251,9 @@ pub struct App {
     /// The open prompt has been drawn. A `y` that arrives before (in the
     /// same burst of keys as the `d`, e.g. pasted text) doesn't confirm it.
     pub prompt_seen: bool,
+    /// The trash couldn't take this transcript: deleting it again deletes
+    /// for good.
+    pub no_trash_for: Option<PathBuf>,
     /// Which sessions are open changed while the view was frozen (a prompt
     /// or rename open); `is:open` catches up once it closes.
     pub live_stale: bool,
@@ -280,6 +287,11 @@ pub struct App {
     pub rename_input: TextInput,
     pub view_mode: ViewMode,
     pub status_message: Option<(String, Instant)>,
+    /// Something wrong since the start (the config, the pins), shown until a
+    /// key is pressed.
+    pub notice: Option<String>,
+    /// The command line's `--project` and `--recent`, as typed.
+    pub only: String,
     pub terminal_height: u16,
     pub preview_inner_width: u16,
     /// First wrapped row of each preview message.
@@ -292,6 +304,8 @@ pub struct App {
     pub preview_keep: Option<PreviewKeep>,
     /// Where reading the shown session's transcript stopped.
     pub preview_tail: Option<crate::parser::ConversationTail>,
+    /// The preview lines that were taken back in Claude Code.
+    pub preview_rewound: Vec<std::ops::Range<usize>>,
     /// A read of what's new in it is on its way.
     pub preview_more_pending: bool,
     /// Total wrapped rows of the current preview (set by `recompute_preview_offsets`).
@@ -379,14 +393,15 @@ impl App {
             enter_yolo: true,
             preview_lines: Default::default(),
             preview_loading: false,
-            preview_session_id: String::new(),
+            preview_path: PathBuf::new(),
             preview_req_tx,
             preview_rx,
-            preview_cache: std::collections::HashMap::new(),
+            preview_cache: HashMap::new(),
             preview_cache_order: VecDeque::new(),
             confirm_delete: false,
             prompt_target: None,
             prompt_seen: false,
+            no_trash_for: None,
             live_stale: false,
             sort_mode: SortMode::Date,
             search_sort: None,
@@ -407,6 +422,8 @@ impl App {
             rename_input: TextInput::default(),
             view_mode: ViewMode::Normal,
             status_message: None,
+            notice: None,
+            only: String::new(),
             terminal_height: 40,
             preview_inner_width: 0,
             preview_line_offsets: Vec::new(),
@@ -414,6 +431,7 @@ impl App {
             scope_root: None,
             preview_keep: None,
             preview_tail: None,
+            preview_rewound: Vec::new(),
             preview_more_pending: false,
             preview_total_rows: 0,
             preview_viewport_height: 0,
@@ -456,7 +474,7 @@ impl App {
             Some((text.clone(), *speaker, before))
         });
         self.preview_keep = Some(PreviewKeep {
-            session: self.preview_session_id.clone(),
+            path: self.preview_path.clone(),
             top,
         });
         // Cached previews were built under the previous setting; drop them so
@@ -465,8 +483,8 @@ impl App {
         self.preview_cache_order.clear();
         self.preview_lines = Default::default();
         self.preview_search_matches.clear();
-        self.preview_session_id.clear();
-        self.preview_tail = None;
+        self.preview_path.clear();
+        self.set_preview_tail(None);
         self.preview_more_pending = false;
         self.preview_loading = false;
         self.preview_scroll = 0;
@@ -509,6 +527,19 @@ impl App {
                 self.selected = 0;
                 self.preview_scroll = 0;
             }
+        }
+    }
+
+    /// `reselect`, but where the session has left the view (unpinned under
+    /// `is:pinned`), stay where it was instead of going back to the top.
+    fn reselect_or_stay(&mut self, path: Option<PathBuf>) {
+        let row = self.selected;
+        let left = path.as_ref().is_some_and(|path| {
+            !self.filtered_indices.iter().any(|&i| self.sessions[i].file_path == *path)
+        });
+        self.reselect(path);
+        if left {
+            self.selected = row.min(self.filtered_indices.len().saturating_sub(1));
         }
     }
 
@@ -572,7 +603,9 @@ impl App {
             .filters
             .contains(&crate::query::Filter::Open);
         if filters_on_open {
-            self.rebuild_view_keep_selection();
+            let path = self.selected_path();
+            self.recompute_view();
+            self.reselect_or_stay(path);
         }
     }
 
@@ -656,11 +689,10 @@ impl App {
         if !s.cwd.is_empty() {
             return Path::new(&s.cwd).starts_with(root);
         }
-        let encoded = crate::index::encode_project_path(&root.to_string_lossy());
         s.file_path
             .parent()
             .and_then(|p| p.file_name())
-            .is_some_and(|name| name.to_string_lossy() == encoded)
+            .is_some_and(|name| crate::index::is_project_folder(&name.to_string_lossy(), &root.to_string_lossy()))
     }
 
     /// Rebuild filtered_indices from scratch: search → scope → size filter →
@@ -713,7 +745,7 @@ impl App {
         self.sessions = sessions;
         self.text_cache = text;
         self.recompute_view();
-        self.reselect(selected);
+        self.reselect_or_stay(selected);
     }
 
     fn recompute_view(&mut self) {
@@ -753,8 +785,12 @@ impl App {
         s.headless && !self.show_headless && !self.bookmarks.contains(&s.id)
     }
 
-    /// The sessions there are to list, before scope, search and filters.
+    /// The sessions there are to list, before scope, search and filters:
+    /// headless ones too when the search asks for those.
     pub fn listable_count(&self) -> usize {
+        if self.query().filters.iter().any(|f| f.includes_headless()) {
+            return self.sessions.len();
+        }
         self.sessions.iter().filter(|s| !self.is_hidden_headless(s)).count()
     }
 
@@ -860,8 +896,11 @@ impl App {
             self.filtered_indices = (0..self.sessions.len()).collect();
             return;
         }
-        let finders: Vec<Finder> = tokens.iter().map(|t| Finder::new(t.as_bytes())).collect();
         let phrase = tokens.join(" ");
+        // Each word once, however often it's in a pasted text.
+        let mut once = HashSet::new();
+        let tokens: Vec<&str> = tokens.into_iter().filter(|t| once.insert(*t)).collect();
+        let finders: Vec<Finder> = tokens.iter().map(|t| Finder::new(t.as_bytes())).collect();
         let phrase_finder = Finder::new(phrase.as_bytes());
 
         let text_cache = &self.text_cache;
@@ -1050,7 +1089,7 @@ impl App {
         self.rebuild_view();
         // Still previewing the same session: mark the new words. (Otherwise
         // the lines belong to another session; its load does this.)
-        if self.selected_session().is_some_and(|s| s.id == self.preview_session_id) {
+        if self.selected_session().is_some_and(|s| s.file_path == self.preview_path) {
             self.refresh_preview_matches(true);
         }
     }
@@ -1089,7 +1128,7 @@ impl App {
             return;
         };
         let pinned = !self.bookmarks.contains(&id);
-        self.change_bookmarks(|set| {
+        let saved = self.change_bookmarks(|set| {
             if pinned {
                 set.insert(id.clone());
             } else {
@@ -1099,8 +1138,14 @@ impl App {
         // Re-sort to float bookmarks to top, keeping the cursor on this
         // session. A full rebuild (not just `apply_sort`) so relevance order
         // is recomputed rather than inherited from the pre-pin order.
-        self.rebuild_view_keep_selection();
-        self.set_status(if pinned { "Pinned".to_string() } else { "Unpinned".to_string() });
+        let path = self.selected_path();
+        self.recompute_view();
+        self.reselect_or_stay(path);
+        let done = if pinned { "Pinned" } else { "Unpinned" };
+        self.set_status(match saved {
+            Ok(()) => done.to_string(),
+            Err(e) => format!("{} only until sessy closes: it can't be saved ({})", done, e),
+        });
     }
 
     pub fn export_selected(&mut self) {
@@ -1122,10 +1167,11 @@ impl App {
         let Some(session) = self.selected_session() else {
             return;
         };
-        let here = std::env::current_dir().ok();
-        let cmd = resume_command(session, here.as_deref());
+        let cmd = resume_command(session);
+        use crate::clipboard::Copied;
         match crate::clipboard::copy(&cmd) {
-            Ok(()) => self.set_status(format!("Copied: {}", cmd)),
+            Ok(Copied::Done) => self.set_status(format!("Copied: {}", cmd)),
+            Ok(Copied::Asked) => self.set_status(format!("Sent to your terminal's clipboard: {}", cmd)),
             Err(e) => self.set_status(format!("Copy failed ({}): {}", e, cmd)),
         }
     }
@@ -1259,7 +1305,7 @@ impl App {
     /// query when one is typed, otherwise the words of the session search, so
     /// a search result opens with its hits marked.
     pub fn preview_terms(&self) -> Vec<String> {
-        let find = crate::fold::fold(self.preview_search_query.text());
+        let find = crate::fold::fold_spaced(self.preview_search_query.text());
         if !find.is_empty() {
             return vec![find];
         }
@@ -1275,17 +1321,13 @@ impl App {
             self.preview_search_matches.clear();
             return;
         }
-        let finders: Vec<memchr::memmem::Finder> = terms
-            .iter()
-            .map(|t| memchr::memmem::Finder::new(t.as_bytes()))
-            .collect();
+        let any = crate::terms::Terms::new(&terms);
         self.preview_search_matches = self
             .preview_lines
             .iter()
             .enumerate()
             .filter(|(_, (_orig, lower, speaker))| {
-                *speaker != Speaker::Day
-                    && finders.iter().any(|f| f.find(lower.as_bytes()).is_some())
+                *speaker != Speaker::Day && any.are_in(lower)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1293,6 +1335,10 @@ impl App {
         // (where the list's match line points), passing over the recap
         // pinned at the top; `N` still goes back to earlier hits.
         if self.preview_search_query.is_empty() {
+            let finders: Vec<memchr::memmem::Finder> = terms
+                .iter()
+                .map(|t| memchr::memmem::Finder::new(t.as_bytes()))
+                .collect();
             let lines = &self.preview_lines;
             let has_all = |i: usize| finders.iter().all(|f| f.find(lines[i].1.as_bytes()).is_some());
             let in_conversation = |i: usize| lines[i].2 != Speaker::Recap;
@@ -1346,34 +1392,34 @@ impl App {
         lines: Vec<(String, String, Speaker)>,
         first_rule: Option<(usize, String)>,
         tail: crate::parser::ConversationTail,
-        new_prompts: u32,
     ) -> bool {
         if lines.is_empty() && first_rule.is_none() {
-            // Only part of a line so far: just where reading got to.
-            if let Some(cached) = self.preview_cache.get_mut(&self.preview_session_id) {
+            // Nothing to show in it: just where reading got to.
+            if let Some(cached) = self.preview_cache.get_mut(&self.preview_path) {
                 cached.tail = Some(tail.clone());
             }
-            self.preview_tail = Some(tail);
-            return false;
+            let rewound = std::mem::take(&mut self.preview_rewound);
+            self.set_preview_tail(Some(tail));
+            return self.preview_rewound != rewound;
         }
         let at_bottom = self.preview_scroll >= self.max_preview_scroll();
         let place = self.preview_place();
         let current = self.preview_search_matches.get(self.preview_search_current).copied();
-        let id = self.preview_session_id.clone();
+        let path = self.preview_path.clone();
         // Not shared with the cache while it changes: no copy.
-        self.preview_cache.remove(&id);
+        self.preview_cache.remove(&path);
         let recap = usize::from(self.preview_lines.first().is_some_and(|l| l.2 == Speaker::Recap));
         let old_len = self.preview_lines.len();
         let shown = Arc::make_mut(&mut self.preview_lines);
         let ruled = first_rule.map(|(at, rule)| {
             let at = (recap + at).min(shown.len());
-            let lower = crate::fold::fold(&rule);
+            let lower = crate::fold::fold_spaced(&rule);
             shown.insert(at, (rule, lower, Speaker::Day));
             at
         });
         shown.extend(lines);
-        self.cache_preview(id.clone(), self.preview_lines.clone(), Some(tail.clone()));
-        self.preview_tail = Some(tail);
+        self.cache_preview(path.clone(), self.preview_lines.clone(), Some(tail.clone()));
+        self.set_preview_tail(Some(tail));
         match ruled {
             Some(_) => self.recompute_preview_offsets(),
             None => self.lay_out_preview_from(old_len),
@@ -1394,10 +1440,21 @@ impl App {
                 self.restore_preview_place((line + 1, into));
             }
         }
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-            s.message_count += new_prompts;
+        // (Counted, not added up: the index may have been here before.)
+        let prompts = self.preview_lines.iter().filter(|l| l.2 == Speaker::User).count() as u32;
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.file_path == path) {
+            s.message_count = prompts;
         }
         true
+    }
+
+    /// Where reading the lines shown (`preview_lines`, set before this)
+    /// stopped, and what it says about them.
+    pub fn set_preview_tail(&mut self, tail: Option<crate::parser::ConversationTail>) {
+        let recap = usize::from(self.preview_lines.first().is_some_and(|l| l.2 == Speaker::Recap));
+        let rewound = tail.as_ref().map(|t| t.rewound()).unwrap_or_default();
+        self.preview_rewound = rewound.into_iter().map(|r| r.start + recap..r.end + recap).collect();
+        self.preview_tail = tail;
     }
 
     /// Rows a preview line takes at `width` (its gap row not included).
@@ -1430,7 +1487,7 @@ impl App {
         // which for a big session is most of the cost of showing it.
         let cached = self
             .preview_cache
-            .get(&self.preview_session_id)
+            .get(&self.preview_path)
             .filter(|c| Arc::ptr_eq(&c.lines, &self.preview_lines));
         if let Some((_, offsets, total)) = cached.and_then(|c| c.layout.as_ref()).filter(|l| l.0 == width) {
             self.preview_line_offsets.clone_from(offsets);
@@ -1443,7 +1500,7 @@ impl App {
     /// Keep the layout just computed with the cached lines it's for.
     fn remember_preview_layout(&mut self) {
         let width = self.preview_body_width();
-        if let Some(c) = self.preview_cache.get_mut(&self.preview_session_id)
+        if let Some(c) = self.preview_cache.get_mut(&self.preview_path)
             && Arc::ptr_eq(&c.lines, &self.preview_lines)
         {
             c.layout = Some((width, self.preview_line_offsets.clone(), self.preview_total_rows));
@@ -1505,7 +1562,7 @@ impl App {
     /// and open at the first search hit, or (after `T`) where you were.
     pub fn preview_loaded(&mut self) {
         self.recompute_preview_offsets();
-        let keep = self.preview_keep.take_if(|k| k.session == self.preview_session_id);
+        let keep = self.preview_keep.take_if(|k| k.path == self.preview_path);
         let Some(keep) = keep else {
             // While searching, open at the first hit.
             self.refresh_preview_matches(true);
@@ -1556,8 +1613,7 @@ impl App {
         let Some((text, _lower, _speaker)) = self.preview_lines.get(line_idx) else {
             return 0;
         };
-        let terms = self.preview_terms();
-        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let terms = crate::terms::Terms::new(&self.preview_terms());
         crate::ui::message_rows_marked(text, self.preview_body_width(), &terms)
             .iter()
             .position(|(_, marks)| !marks.is_empty())
@@ -1636,13 +1692,13 @@ impl App {
 
     pub fn cache_preview(
         &mut self,
-        session_id: String,
+        path: PathBuf,
         lines: PreviewLines,
         tail: Option<crate::parser::ConversationTail>,
     ) {
-        self.preview_cache_order.retain(|id| *id != session_id);
-        self.preview_cache_order.push_back(session_id.clone());
-        self.preview_cache.insert(session_id, CachedPreview { lines, layout: None, tail });
+        self.preview_cache_order.retain(|p| *p != path);
+        self.preview_cache_order.push_back(path.clone());
+        self.preview_cache.insert(path, CachedPreview { lines, layout: None, tail });
         self.trim_preview_cache(PREVIEW_CACHE_ENTRIES, PREVIEW_CACHE_BYTES);
     }
 
@@ -1672,6 +1728,13 @@ impl App {
         }
     }
 
+    /// Deleting the selected session can't be undone: the trash couldn't
+    /// take it a moment ago.
+    pub fn deletes_for_good(&self) -> bool {
+        self.no_trash_for.is_some()
+            && self.no_trash_for.as_ref() == self.selected_session().map(|s| &s.file_path)
+    }
+
     /// The delete prompt was answered `y`: delete the session it named, if
     /// that's still the one selected.
     pub fn confirm_delete_prompt(&mut self) {
@@ -1694,14 +1757,24 @@ impl App {
         };
         let id = self.sessions[real_idx].id.clone();
         let path = self.sessions[real_idx].file_path.clone();
-        // Into the trash when possible; when it can't take the file (another
-        // disk, no cache dir), delete for good as before.
+        // Into the trash. When that can't take it (a full disk), nothing is
+        // deleted until the person has been told and asks again.
         let trashed = self
             .trash_dir
             .as_ref()
             .map(|root| crate::trash::move_to_trash(&path, root, &id));
-        let slot = match &trashed {
-            Some(Ok(slot)) => Some(slot.clone()),
+        let for_good = self.no_trash_for.take().as_ref() == Some(&path);
+        let slot = match trashed {
+            Some(Ok(slot)) => Some(slot),
+            Some(Err(e)) if !for_good => {
+                if !path.exists() {
+                    self.set_status(format!("Delete failed: {}", e));
+                    return;
+                }
+                self.set_status(format!("Not deleted: no copy can be kept to undo it ({}). d deletes it for good", e));
+                self.no_trash_for = Some(path);
+                return;
+            }
             _ => None,
         };
         if slot.is_none() {
@@ -1715,8 +1788,10 @@ impl App {
             }
         }
         self.restored.remove(&path);
-        self.deleted.insert(path);
+        self.deleted.insert(path.clone());
         let undoable = slot.is_some();
+        // (Not listed, maybe: `--project` shows only some.)
+        let has_copy = self.sessions[real_idx].has_copy();
         let pinned = self.bookmarks.contains(&id);
         let meta = self.sessions.remove(real_idx);
         if let Some(slot) = slot {
@@ -1738,18 +1813,20 @@ impl App {
         self.preview_scroll = 0;
         self.preview_lines = Default::default();
         self.preview_search_matches.clear();
-        self.preview_session_id.clear();
-        self.preview_tail = None;
+        self.preview_path.clear();
+        self.set_preview_tail(None);
         self.preview_more_pending = false;
         self.preview_loading = false;
         self.recompute_preview_offsets();
-        self.preview_cache.remove(&id);
-        self.preview_cache_order.retain(|c| c != &id);
-        self.cleanup_bookmark_for_deleted(&id);
-        self.set_status(match trashed {
-            _ if undoable => "Session deleted — u undoes".to_string(),
-            Some(Err(e)) => format!("Session deleted for good (no copy kept: {})", e),
-            _ => "Session deleted".to_string(),
+        self.preview_cache.remove(&path);
+        self.preview_cache_order.retain(|p| *p != path);
+        if !has_copy {
+            self.cleanup_bookmark_for_deleted(&id);
+        }
+        self.set_status(if undoable {
+            "Session deleted — u undoes".to_string()
+        } else {
+            "Session deleted for good".to_string()
         });
     }
 
@@ -1777,21 +1854,29 @@ impl App {
         self.restored.insert(path.clone());
         let id = deleted.meta.id.clone();
         let name = deleted.meta.display_name().to_string();
-        if deleted.pinned {
+        let saved = if deleted.pinned {
             self.change_bookmarks(|set| {
                 set.insert(id.clone());
-            });
-        }
+            })
+        } else {
+            Ok(())
+        };
         self.sessions.push(deleted.meta);
         self.view_mode = ViewMode::Normal;
         self.recompute_view();
         self.reselect(Some(path));
-        self.set_status(format!("Restored \"{}\"", name));
+        self.set_status(match saved {
+            Ok(()) => format!("Restored \"{}\"", name),
+            Err(e) => format!("Restored \"{}\", but its pin can't be saved ({})", name, e),
+        });
     }
 
+    /// Drop the pin of a session just deleted, unless a copy of it (another
+    /// project folder's session with the same ID) still has it.
     pub fn cleanup_bookmark_for_deleted(&mut self, id: &str) {
-        if self.bookmarks.contains(id) {
-            self.change_bookmarks(|set| {
+        if self.bookmarks.contains(id) && !self.sessions.iter().any(|s| s.id == id) {
+            // (Should that not be saved, a pin without a session does no harm.)
+            let _ = self.change_bookmarks(|set| {
                 set.remove(id);
             });
         }
@@ -1866,10 +1951,13 @@ impl App {
 
     fn compute_snippet(&self, real_idx: usize) -> Option<Snippet> {
         let s = self.sessions.get(real_idx)?;
+        /// Words looked for on their own, of a long pasted search: the line
+        /// has room for a few.
+        const MAX_WORDS: usize = 24;
         let phrase = self.search_phrase();
         let mut words: Vec<&str> = Vec::new();
         for word in phrase.split(' ').filter(|w| !w.is_empty()) {
-            if !words.contains(&word) {
+            if words.len() < MAX_WORDS && !words.contains(&word) {
                 words.push(word);
             }
         }
@@ -1986,12 +2074,30 @@ impl App {
             // A fork gets a session ID of its own; nothing to collide with.
             _ => None,
         };
-        if target.is_some_and(|s| self.live_status(s).is_some()) {
+        let ask = target.and_then(|s| self.live_status(s)).is_some_and(|live| {
+            // One in the background is opened here, not started twice. Only
+            // its permissions can't be changed on the way.
+            !live.background || matches!(action, AppAction::LaunchDangerously(_))
+        });
+        if ask {
             self.confirm_resume = Some(action);
             self.prompt_seen = false;
         } else {
             self.action = action;
         }
+    }
+
+    /// The resume prompt was answered `y`.
+    pub fn confirm_resume_prompt(&mut self) {
+        let Some(action) = self.confirm_resume.take().filter(|_| self.prompt_seen) else {
+            return;
+        };
+        let background = |s| self.live_status(s).is_some_and(|live| live.background);
+        self.action = match action {
+            // Claude Code refuses to skip permissions for it, so just open it.
+            AppAction::LaunchDangerously(i) if self.sessions.get(i).is_some_and(background) => AppAction::Launch(i),
+            action => action,
+        };
     }
 
     /// The session an action is for.
@@ -2027,15 +2133,13 @@ impl App {
     }
 
     /// Change the pins, in memory and (merged with what another sessy may
-    /// have saved since) on disk.
-    fn change_bookmarks(&mut self, change: impl Fn(&mut HashSet<String>)) {
+    /// have saved since) on disk. An error says why it's only in memory.
+    fn change_bookmarks(&mut self, change: impl Fn(&mut HashSet<String>)) -> Result<(), String> {
         change(&mut self.bookmarks);
         if let Some(path) = &self.bookmarks_file {
-            match crate::bookmarks::update(path, change) {
-                Some(saved) => self.bookmarks = saved,
-                None => self.set_status("Couldn't read the pins file; this change isn't saved".to_string()),
-            }
+            self.bookmarks = crate::bookmarks::update(path, change)?;
         }
+        Ok(())
     }
 
     fn clear_search(&mut self) {
@@ -2045,7 +2149,7 @@ impl App {
         // Leaving a search keeps the session you were on, in its browse position.
         self.reselect(path);
         // Still previewing it: its search hits are no longer hits.
-        if self.selected_session().is_some_and(|s| s.id == self.preview_session_id) {
+        if self.selected_session().is_some_and(|s| s.file_path == self.preview_path) {
             self.refresh_preview_matches(false);
         }
     }
@@ -2102,13 +2206,11 @@ fn without_text(mut s: SessionMeta) -> SessionMeta {
     s
 }
 
-/// Shell command that resumes `session`, prefixed with a `cd` into its
-/// directory when that differs from `here` (Claude Code looks sessions up by
-/// the directory it's started in).
-pub fn resume_command(session: &SessionMeta, here: Option<&Path>) -> String {
-    let resume = format!("claude --resume {}", session.id);
-    let dir = Path::new(&session.cwd);
-    if session.cwd.is_empty() || here == Some(dir) {
+/// Shell command that resumes `session` from anywhere: with a `cd` into its
+/// directory, where Claude Code will work.
+pub fn resume_command(session: &SessionMeta) -> String {
+    let resume = format!("claude --resume {}", shell_quote(&session.resume_as()));
+    if session.cwd.is_empty() {
         return resume;
     }
     format!("cd {} && {}", shell_quote(&session.cwd), resume)
@@ -2779,7 +2881,7 @@ mod search_tests {
         let mut app = three_sessions();
         app.sessions[1].name_lc = "caddy box".into();
         preview_of(&mut app, &[("set up caddy", Speaker::Assistant)]);
-        app.preview_session_id = "b".into();
+        app.preview_path = "/tmp/b.jsonl".into();
         app.search_query = "caddy".into();
         app.apply_search();
         assert_eq!(selected_id(&app), "b");
@@ -2797,7 +2899,7 @@ mod search_tests {
         app.print_mode = true;
         let first = app.filtered_indices[0];
         let id = app.sessions[first].id.clone();
-        app.live.insert(id, crate::live::LiveSession { pid: 1, busy: true });
+        app.live.insert(id, crate::live::LiveSession { pid: 1, busy: true, background: false });
         app.request_resume(AppAction::Print(first));
         assert_eq!(app.confirm_resume, Some(AppAction::Print(first)));
         app.print_mode = false;
@@ -2853,19 +2955,17 @@ mod search_tests {
     }
 
     #[test]
-    fn test_resume_command_cds_only_when_needed() {
+    fn test_resume_command_works_from_anywhere() {
         let mut s = make_session("abc", "", "", "p", "main", vec![]);
         s.cwd = "/Users/me/My Projects/it's".into();
         assert_eq!(
-            resume_command(&s, Some(Path::new("/tmp"))),
+            resume_command(&s),
             r"cd '/Users/me/My Projects/it'\''s' && claude --resume abc"
         );
-        assert_eq!(
-            resume_command(&s, Some(Path::new("/Users/me/My Projects/it's"))),
-            "claude --resume abc"
-        );
         s.cwd = String::new();
-        assert_eq!(resume_command(&s, None), "claude --resume abc");
+        assert_eq!(resume_command(&s), "claude --resume abc");
+        s.id = "a b;c".into();
+        assert_eq!(resume_command(&s), "claude --resume 'a b;c'");
     }
 
     #[test]
@@ -3093,9 +3193,9 @@ mod search_tests {
     #[test]
     fn test_toggling_tools_keeps_the_find_and_the_place() {
         let mut app = three_sessions();
-        let id = app.selected_session().unwrap().id.clone();
+        let path = app.selected_session().unwrap().file_path.clone();
         long_preview(&mut app);
-        app.preview_session_id = id.clone();
+        app.preview_path = path;
         app.preview_search_query = "message 3".into();
         app.refresh_preview_matches(true);
         app.preview_scroll = app.preview_line_offsets[20];
@@ -3127,7 +3227,6 @@ mod search_tests {
     #[test]
     fn test_toggling_tools_returns_to_the_same_one_of_repeated_messages() {
         let mut app = three_sessions();
-        let id = app.selected_session().unwrap().id.clone();
         let lines: Vec<_> = (0..30)
             .flat_map(|i| {
                 let answer = format!("answer {} {}", i, "word ".repeat(30));
@@ -3138,7 +3237,7 @@ mod search_tests {
             })
             .collect();
         app.preview_lines = lines.clone().into();
-        app.preview_session_id = id;
+        app.preview_path = app.selected_session().unwrap().file_path.clone();
         app.preview_inner_width = 40;
         app.preview_viewport_height = 10;
         app.recompute_preview_offsets();
@@ -3647,7 +3746,7 @@ mod search_tests {
         app.apply_search();
         assert_eq!(ids(&app), vec!["c"]);
 
-        app.live.insert("b".into(), crate::live::LiveSession { pid: 1, busy: false });
+        app.live.insert("b".into(), crate::live::LiveSession { pid: 1, busy: false, background: false });
         app.search_query = "is:open auth".into();
         app.apply_search();
         assert_eq!(ids(&app), vec!["b"]);
@@ -3663,7 +3762,7 @@ mod search_tests {
         app.search_query = "is:open".into();
         app.apply_search();
         assert!(app.filtered_indices.is_empty());
-        app.live.insert("b".into(), crate::live::LiveSession { pid: 1, busy: false });
+        app.live.insert("b".into(), crate::live::LiveSession { pid: 1, busy: false, background: false });
         app.live_changed();
         assert_eq!(ids(&app), vec!["b"]);
         app.live.clear();
@@ -3714,7 +3813,7 @@ mod search_tests {
     }
 
     #[test]
-    fn test_delete_without_a_usable_trash_still_deletes() {
+    fn test_without_a_usable_trash_nothing_is_deleted_until_asked_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jsonl");
         std::fs::write(&path, "{}\n").unwrap();
@@ -3725,12 +3824,28 @@ mod search_tests {
         let mut app = App::new(vec![s], false, HashSet::new(), empty_cache());
         app.trash_dir = Some(blocker.join("trash"));
         app.delete_selected();
+        assert!(path.exists(), "it couldn't be undone, and nobody said so yet");
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.active_status().is_some_and(|m| m.starts_with("Not deleted")));
+        assert!(app.deletes_for_good(), "the next prompt says so");
+        app.delete_selected();
         assert!(!path.exists());
         assert!(app.sessions.is_empty());
-        assert!(
-            app.active_status().is_some_and(|m| m.starts_with("Session deleted for good")),
-            "no undo promised, and it says so"
-        );
+        assert_eq!(app.active_status(), Some("Session deleted for good"));
+    }
+
+    #[test]
+    fn test_the_pin_of_a_copy_that_isnt_listed_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut listed = make_session("a", "x", "", "p", "main", vec![]);
+        for project in ["-old", "-new"] {
+            std::fs::create_dir(dir.path().join(project)).unwrap();
+            listed.file_path = dir.path().join(project).join("a.jsonl");
+            std::fs::write(&listed.file_path, "{}\n").unwrap();
+        }
+        let mut app = App::new(vec![listed], false, HashSet::from(["a".to_string()]), empty_cache());
+        app.delete_selected();
+        assert!(app.sessions.is_empty() && app.bookmarks.contains("a"));
     }
 
     /// A transcript `path` with these user prompts, shown in the preview of
@@ -3752,7 +3867,7 @@ mod search_tests {
             .into_iter()
             .map(|(sp, t)| (t.clone(), crate::fold::fold(&t), sp))
             .collect();
-        app.preview_session_id = "a".into();
+        app.preview_path = "/tmp/a.jsonl".into();
         app.preview_lines = Arc::new(lines);
         app.preview_tail = Some(tail);
         app.preview_inner_width = 40;
@@ -3765,9 +3880,8 @@ mod search_tests {
     fn read_on(app: &mut App, path: &Path) -> bool {
         let mut tail = app.preview_tail.clone().unwrap();
         let more = crate::parser::read_conversation(path, &mut tail);
-        let users = more.lines.iter().filter(|(sp, _)| *sp == Speaker::User).count() as u32;
         let lines = more.lines.into_iter().map(|(sp, t)| (t.clone(), crate::fold::fold(&t), sp)).collect();
-        app.append_preview(lines, more.first_rule, tail, users)
+        app.append_preview(lines, more.first_rule, tail)
     }
 
     #[test]
@@ -3808,7 +3922,6 @@ mod search_tests {
         let mut app = three_sessions();
         shown_transcript(&mut app, &path, &["one", "two", "three"]);
         app.preview_scroll = app.max_preview_scroll(); // reading the end
-        let count = app.sessions[0].message_count;
         append_prompt(&path, "four", "2026-11-10T12:05:00Z");
         read_on(&mut app, &path);
         let texts: Vec<&str> = app.preview_lines.iter().map(|l| l.0.as_str()).collect();
@@ -3818,7 +3931,12 @@ mod search_tests {
         let rows = app.preview_total_rows;
         app.recompute_preview_offsets();
         assert_eq!(app.preview_total_rows, rows, "laid out as a full layout would");
-        assert_eq!(app.sessions[0].message_count, count + 1);
+        assert_eq!(app.sessions[0].message_count, 4);
+        // Also when the index has counted the new one already.
+        append_prompt(&path, "five", "2026-11-10T12:06:00Z");
+        app.sessions[0].message_count = 5;
+        read_on(&mut app, &path);
+        assert_eq!(app.sessions[0].message_count, 5);
     }
 
     #[test]
@@ -3857,21 +3975,21 @@ mod search_tests {
             Arc::new(vec![("x".repeat(n), "x".repeat(n), Speaker::User)])
         };
         for (id, n) in [("a", 400), ("b", 400), ("c", 400)] {
-            app.cache_preview(id.into(), lines(n), None);
+            app.cache_preview(format!("/tmp/{}.jsonl", id).into(), lines(n), None);
         }
         app.trim_preview_cache(10, 1000);
-        assert_eq!(Vec::from(app.preview_cache_order.clone()), ["c"], "oldest out, by bytes");
-        app.cache_preview("d".into(), lines(5000), None);
+        assert_eq!(Vec::from(app.preview_cache_order.clone()), [PathBuf::from("/tmp/c.jsonl")], "oldest out, by bytes");
+        app.cache_preview("/tmp/d.jsonl".into(), lines(5000), None);
         app.trim_preview_cache(10, 1000);
-        assert!(app.preview_cache.contains_key("d"), "the newest stays even when too big");
+        assert!(app.preview_cache.contains_key(Path::new("/tmp/d.jsonl")), "the newest stays even when too big");
 
         // Shown again at the same width: the stored layout is used.
-        app.preview_session_id = "d".into();
-        app.preview_lines = app.preview_cache["d"].lines.clone();
+        app.preview_path = "/tmp/d.jsonl".into();
+        app.preview_lines = app.preview_cache[Path::new("/tmp/d.jsonl")].lines.clone();
         app.preview_inner_width = 40;
         app.recompute_preview_offsets();
         let rows = app.preview_total_rows;
-        assert!(app.preview_cache["d"].layout.as_ref().is_some_and(|l| l.2 == rows));
+        assert!(app.preview_cache[Path::new("/tmp/d.jsonl")].layout.as_ref().is_some_and(|l| l.2 == rows));
         app.preview_total_rows = 0;
         app.recompute_preview_offsets();
         assert_eq!(app.preview_total_rows, rows);
@@ -3889,15 +4007,15 @@ mod search_tests {
         let mut a_lines = filler.clone();
         a_lines.push(("needle".into(), "needle".into(), Speaker::User));
         app.preview_lines = a_lines.into();
-        app.preview_session_id = "a".into();
+        app.preview_path = "/tmp/a.jsonl".into();
         app.recompute_preview_offsets();
-        app.cache_preview("b".into(), filler.into(), None);
+        app.cache_preview("/tmp/b.jsonl".into(), filler.into(), None);
         app.sessions[1].name_lc = "needle".into();
 
         app.search_query = "needle".into();
         app.apply_search();
         crate::preview::request_preview(&mut app);
-        assert_eq!(app.preview_session_id, "b");
+        assert_eq!(app.preview_path, Path::new("/tmp/b.jsonl"));
         assert_eq!(app.preview_scroll, 0, "not a's hit position");
     }
 
@@ -3921,7 +4039,7 @@ mod search_tests {
         let mut app = three_sessions();
         app.live.insert(
             "a".into(),
-            crate::live::LiveSession { pid: 42, busy: true },
+            crate::live::LiveSession { pid: 42, busy: true, background: false },
         );
         app.request_resume(AppAction::Launch(0));
         assert_eq!(app.action, AppAction::None);
@@ -3934,7 +4052,7 @@ mod search_tests {
 
         let mut app = three_sessions();
         app.move_down();
-        app.live.insert("a".into(), crate::live::LiveSession { pid: 42, busy: false });
+        app.live.insert("a".into(), crate::live::LiveSession { pid: 42, busy: false, background: false });
         app.request_resume(AppAction::Launch(1));
         assert_eq!(app.action, AppAction::Launch(1), "only the open one asks");
     }
@@ -3987,11 +4105,14 @@ mod search_tests {
 
     #[test]
     fn test_delete_removes_bookmark() {
-        let sessions = vec![make_session("a", "", "t", "p", "main", vec![])];
-        let mut bookmarks = HashSet::new();
-        bookmarks.insert("a".to_string());
-        let mut app = App::new(sessions, false, bookmarks, empty_cache());
-        app.selected = 0;
+        // The same session in two project folders (one copied): the pin is
+        // both's, and goes with the last.
+        let sessions = vec![make_session("a", "", "t", "p", "main", vec![]); 2];
+        let mut app = App::new(sessions, false, HashSet::from(["a".to_string()]), empty_cache());
+        app.sessions.pop();
+        app.cleanup_bookmark_for_deleted("a");
+        assert!(app.bookmarks.contains("a"));
+        app.sessions.pop();
         app.cleanup_bookmark_for_deleted("a");
         assert!(!app.bookmarks.contains("a"));
     }

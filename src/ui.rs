@@ -3,6 +3,7 @@ use crate::dates::{self, Date};
 use crate::input::TextInput;
 use crate::parser::Speaker;
 use crate::session::{format_duration, format_file_size, size_category, SessionMeta};
+use crate::terms::Terms;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,30 +15,74 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// Width of the speaker column ("USER: ", "ASST: ", …) in the preview.
 pub const PREFIX_WIDTH: usize = 6;
 
+/// `fg` on `bg`, for what only its background tells apart: hits, prompts,
+/// the picked day. Without colors (`NO_COLOR`), reversed.
+fn on(fg: Color, bg: Color) -> Style {
+    let style = Style::default().fg(fg).bg(bg);
+    if no_color() { style.add_modifier(Modifier::REVERSED) } else { style }
+}
+
+fn no_color() -> bool {
+    static NO_COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_COLOR.get_or_init(|| std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()))
+}
+
+/// Take the colors out of what was drawn. crossterm leaves them out for
+/// `NO_COLOR` itself, but what it sends instead switches bold and reversed
+/// off too.
+fn strip_colors(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
+}
+
+/// Rows of the search box, and of the status bar, in a terminal of `size`.
+/// The bar comes first: it has the prompts, and what goes wrong.
+fn chrome_rows(app: &App, size: Rect) -> (u16, u16) {
+    let typing = matches!(app.focus, Focus::Search | Focus::Rename);
+    let search = if size.height >= 8 || (typing && size.height >= 4) { 3 } else { 0 };
+    let asking = app.confirm_delete || app.confirm_resume.is_some();
+    let bar = match &app.notice {
+        Some(notice) if !asking && size.height >= 12 => {
+            wrap_text(notice, notice_width(size)).len().clamp(1, 4) as u16
+        }
+        _ => 1,
+    };
+    (search, bar)
+}
+
+/// Columns for a notice's text in the status bar.
+fn notice_width(area: Rect) -> usize {
+    (area.width as usize).saturating_sub(2).max(1)
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.terminal_height = area.height;
 
-    let main_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(1),
-        ])
-        .split(area);
+    let (search, bar) = chrome_rows(app, area);
+    let bar = bar.min(area.height);
+    let content = area.height - search - bar;
+    let row = |y: u16, height: u16| Rect::new(area.x, area.y + y, area.width, height);
+    let main_chunks = [row(0, search), row(search, content), row(search + content, bar)];
 
     app.search_area = main_chunks[0];
     // Panes not drawn this frame can't be clicked.
     app.list_area = Rect::default();
     app.preview_area = Rect::default();
     app.timeline_cells.clear();
-    draw_search_bar(frame, app, main_chunks[0]);
+    if search > 0 {
+        draw_search_bar(frame, app, main_chunks[0]);
+    }
     draw_content(frame, app, main_chunks[1]);
     draw_status_bar(frame, app, main_chunks[2]);
 
     if app.show_help {
         draw_help(frame, area, app);
+    }
+    if no_color() {
+        strip_colors(frame.buffer_mut());
     }
 }
 
@@ -283,12 +328,10 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let app: &App = app;
     let max_width = inner.width as usize;
     let phrase = app.search_phrase();
-    let phrase_terms = [phrase.as_str()];
-    let words: Vec<&str> = phrase.split(' ').filter(|w| !w.is_empty()).collect();
-    let match_style = Style::default()
-        .fg(Color::Black)
-        .bg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
+    let phrase_terms = Terms::new(&[phrase.as_str()]);
+    let words = Terms::new(&phrase.split(' ').collect::<Vec<_>>());
+    let no_terms = Terms::new::<&str>(&[]);
+    let match_style = on(Color::Black, Color::Yellow).add_modifier(Modifier::BOLD);
     let today = dates::today();
 
     let mut lines: Vec<Line> = Vec::new();
@@ -307,7 +350,7 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
         let is_selected = visual_idx == app.selected;
         let is_exact = app.is_exact_match(real_idx);
         // Exact matches show where the query hit; partial ones stay plain.
-        let hl: &[&str] = if is_exact { &phrase_terms } else { &[] };
+        let hl = if is_exact { &phrase_terms } else { &no_terms };
         let st = RowStyles::new(is_selected);
 
         // Prefix: selection, pin, live marker.
@@ -657,6 +700,9 @@ fn empty_list_message(app: &App) -> String {
     if let (Some(percent), true) = (app.indexing, app.search_query.is_empty()) {
         return format!("Reading your sessions… {}%", percent);
     }
+    if app.sessions.is_empty() && !app.only.is_empty() {
+        return format!("No sessions with {}.", app.only);
+    }
     if app.sessions.is_empty() {
         return format!(
             "No Claude Code sessions found in {}.",
@@ -669,6 +715,8 @@ fn empty_list_message(app: &App) -> String {
         format!("No sessions match \"{}\".", app.search_query.text())
     } else if let Some(filter) = app.size_filter {
         format!("No {} sessions here.", filter)
+    } else if !app.only.is_empty() {
+        format!("No sessions here with {}.", app.only)
     } else {
         "No sessions in this project yet.".to_string()
     };
@@ -812,10 +860,9 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
             let y = inner.y + 1 + day_idx as u16;
             app.timeline_cells.push((x, y, date));
             if date == selected {
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    Style::default().fg(color).bg(Color::Cyan),
-                ));
+                // (Black: the count's own color can be too close to the
+                // cursor's to see.)
+                spans.push(Span::styled(ch.to_string(), on(Color::Black, Color::Cyan)));
                 spans.push(Span::raw(" "));
             } else {
                 spans.push(Span::styled(format!("{} ", ch), Style::default().fg(color)));
@@ -875,7 +922,7 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  ", Style::default()),
-        Span::styled("░ ", Style::default().fg(Color::Rgb(30, 30, 30))),
+        Span::styled("· ", Style::default().fg(Color::DarkGray)),
         Span::styled("0  ", Style::default().fg(Color::DarkGray)),
         Span::styled("░ ", Style::default().fg(Color::Rgb(14, 68, 41))),
         Span::styled("1  ", Style::default().fg(Color::DarkGray)),
@@ -893,7 +940,7 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn heatmap_cell(count: u32) -> (char, Color) {
     match count {
-        0 => ('░', Color::Rgb(30, 30, 30)),
+        0 => ('·', Color::DarkGray),
         1 => ('░', Color::Rgb(14, 68, 41)),
         2..=3 => ('▒', Color::Rgb(0, 109, 50)),
         4..=5 => ('▓', Color::Rgb(38, 166, 65)),
@@ -1125,19 +1172,16 @@ fn visible_preview_lines(app: &App, viewport: usize) -> Vec<Line<'static>> {
     let start_msg = offsets.partition_point(|&o| o <= scroll).saturating_sub(1);
     let mut skip = scroll.saturating_sub(offsets.get(start_msg).copied().unwrap_or(0));
 
-    let terms = app.preview_terms();
-    let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+    let terms = Terms::new(&app.preview_terms());
+    let no_terms = Terms::new::<&str>(&[]);
     let current_match = app
         .preview_search_matches
         .get(app.preview_search_current)
         .copied();
-    let match_style_current = Style::default()
-        .fg(Color::Black)
-        .bg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
+    let match_style_current = on(Color::Black, Color::Yellow).add_modifier(Modifier::BOLD);
     let match_style_other = Style::default()
         .fg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(viewport);
     for (msg_idx, (text, _lower, speaker)) in app.preview_lines.iter().enumerate().skip(start_msg) {
@@ -1156,7 +1200,11 @@ fn visible_preview_lines(app: &App, viewport: usize) -> Vec<Line<'static>> {
             Span::raw(" ")
         };
         let base_style = speaker_style(*speaker);
-        let highlight_terms: &[&str] = if is_match { &terms } else { &[] };
+        // Taken back in Claude Code: still in the transcript, not in the
+        // conversation.
+        let rewound = app.preview_rewound.iter().find(|r| r.contains(&msg_idx));
+        let base_style = if rewound.is_some() { base_style.add_modifier(Modifier::DIM) } else { base_style };
+        let highlight_terms = if is_match { &terms } else { &no_terms };
         let match_style = if is_current { match_style_current } else { match_style_other };
 
         // A day rule is one row, drawn across the pane.
@@ -1195,44 +1243,60 @@ fn visible_preview_lines(app: &App, viewport: usize) -> Vec<Line<'static>> {
             spans.extend(spans_for_hits(&row, &marks, base_style, match_style));
             lines.push(Line::from(spans));
         }
-        // Blank separator row between messages.
+        // The row between messages: blank, or where a rewound part starts
+        // or ends.
+        let next = msg_idx + 1;
+        let more = next < app.preview_lines.len();
+        let label = match rewound {
+            Some(r) if r.end == next && r.start == 0 && more => "above: rewound · the conversation starts here",
+            Some(r) if r.end == next && more => "the conversation goes on here",
+            _ if app.preview_rewound.iter().any(|r| r.start == next) => "rewound: no longer in the conversation",
+            _ => "",
+        };
         if skip > 0 {
             skip -= 1;
         } else if lines.len() < viewport {
-            lines.push(Line::from(""));
+            lines.push(if label.is_empty() {
+                Line::from("")
+            } else {
+                Line::from(vec![
+                    Span::raw(" ".repeat(PREFIX_WIDTH + 1)),
+                    Span::styled(truncate_width(&format!("┄┄ {} ┄┄", label), width), speaker_style(Speaker::Day)),
+                ])
+            });
         }
     }
     lines
 }
+
+/// A prompt on fewer columns than this hasn't said what it asks.
+const PROMPT_WIDTH: u16 = 20;
 
 fn draw_status_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     let bar_bg = Color::Rgb(40, 40, 40);
 
     // A pending prompt outranks everything: it's waiting for the next key,
     // and only counts a `y` once it's been seen.
-    if app.confirm_delete || app.confirm_resume.is_some() {
+    if (app.confirm_delete || app.confirm_resume.is_some()) && area.height > 0 && area.width >= PROMPT_WIDTH {
         app.prompt_seen = true;
     }
     let app: &App = app;
     if app.confirm_delete {
-        let warn = Style::default()
-            .fg(Color::White)
-            .bg(Color::Red)
-            .add_modifier(Modifier::BOLD);
-        let hint = Style::default()
-            .fg(Color::Rgb(200, 200, 200))
-            .bg(Color::Red);
-        let open = app.selected_session().and_then(|s| app.live_status(s)).is_some();
+        let warn = on(Color::White, Color::Red).add_modifier(Modifier::BOLD);
+        let hint = on(Color::Rgb(200, 200, 200), Color::Red);
+        let open = app.selected_session().and_then(|s| app.live_status(s));
+        let for_good = app.deletes_for_good();
         // Keys first: on a narrow terminal the name is what gets cut.
         let mut spans = vec![
-            Span::styled(" DELETE ", warn),
+            Span::styled(if for_good { " DELETE FOR GOOD " } else { " DELETE " }, warn),
             Span::styled(" y ", warn),
             Span::styled("confirm  ", hint),
             Span::styled("any other key ", warn),
             Span::styled("cancel  ", hint),
         ];
-        if open {
-            spans.push(Span::styled("open in Claude Code right now  ", warn));
+        if let Some(open) = open {
+            let state = if open.background { "running in the background  " } else { "open in Claude Code right now  " };
+            spans.push(Span::styled(state, warn));
         }
         if let Some(s) = app.selected_session() {
             let used: usize = spans.iter().map(|s| s.content.width()).sum();
@@ -1243,32 +1307,33 @@ fn draw_status_bar(frame: &mut Frame, app: &mut App, area: Rect) {
             ));
         }
         let line = Line::from(spans);
-        let paragraph = Paragraph::new(line).style(Style::default().bg(Color::Red));
+        let paragraph = Paragraph::new(line).style(on(Color::Reset, Color::Red));
         frame.render_widget(paragraph, area);
         return;
     }
 
     if let Some(action) = app.confirm_resume {
-        let warn = Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
-            .add_modifier(Modifier::BOLD);
-        let hint = Style::default().fg(Color::Black).bg(Color::Yellow);
+        let warn = on(Color::Black, Color::Yellow).add_modifier(Modifier::BOLD);
+        let hint = on(Color::Black, Color::Yellow);
+        let live = app.action_target(action).and_then(|s| app.live_status(s));
+        let background = live.is_some_and(|l| l.background);
         let verb = match action {
+            crate::app::AppAction::LaunchDangerously(_) if background => "open it as it runs",
             crate::app::AppAction::LaunchDangerously(_) => "resume (yolo) anyway",
             crate::app::AppAction::Print(_) => "pick anyway",
             _ => "resume anyway",
         };
         // Keys first: on a narrow terminal the explanation is what gets cut.
         let mut spans = vec![
-            Span::styled(" OPEN ELSEWHERE ", warn),
+            Span::styled(if background { " IN THE BACKGROUND " } else { " OPEN ELSEWHERE " }, warn),
             Span::styled(" y ", warn),
             Span::styled(format!("{}  ", verb), hint),
             Span::styled("any other key ", warn),
             Span::styled("cancel  ", hint),
         ];
         if let Some(s) = app.action_target(action) {
-            let state = match app.live_status(s) {
+            let state = match live {
+                Some(l) if l.background => "running; its permissions stay as they are".to_string(),
                 Some(l) if l.busy => format!("working in Claude Code pid {}", l.pid),
                 Some(l) => format!("open in Claude Code pid {}", l.pid),
                 None => String::new(),
@@ -1282,9 +1347,19 @@ fn draw_status_bar(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         let line = Line::from(spans);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(Color::Yellow)),
+            Paragraph::new(line).style(on(Color::Reset, Color::Yellow)),
             area,
         );
+        return;
+    }
+
+    if let Some(notice) = &app.notice {
+        let style = Style::default().fg(Color::White).bg(Color::Rgb(130, 60, 0));
+        let lines: Vec<Line> = wrap_text(notice, notice_width(area))
+            .into_iter()
+            .map(|row| Line::from(format!(" {}", row)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).style(style), area);
         return;
     }
 
@@ -1399,6 +1474,8 @@ fn draw_status_bar(frame: &mut Frame, app: &mut App, area: Rect) {
 fn session_badges(s: &SessionMeta, live: Option<crate::live::LiveSession>) -> String {
     let mut parts: Vec<String> = Vec::new();
     match live {
+        Some(l) if l.background && l.busy => parts.push("● working in the background".to_string()),
+        Some(l) if l.background => parts.push("● in the background".to_string()),
         Some(l) if l.busy => parts.push("● working elsewhere".to_string()),
         Some(_) => parts.push("● open elsewhere".to_string()),
         None => {}
@@ -1571,29 +1648,28 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
 /// visible, plus the cursor's column within it. Long queries scroll
 /// horizontally instead of running off the box.
 fn visible_input(input: &TextInput, width: usize) -> (String, u16) {
-    let chars: Vec<char> = input.text().chars().collect();
-    let cursor = input.cursor_chars().min(chars.len());
-    let cw = |c: &char| c.width().unwrap_or(0);
+    let (before, after) = input.around_cursor();
     let width = width.max(1);
     // Walk back from the cursor to the furthest start that keeps it on screen.
-    let mut start = cursor;
-    let mut before = 0;
-    while start > 0 && before + cw(&chars[start - 1]) < width {
-        start -= 1;
-        before += cw(&chars[start]);
-    }
-    let mut visible = String::new();
-    let mut used = 0;
-    for c in &chars[start..] {
-        let w = cw(c);
-        if used + w > width {
+    let mut start = before.len();
+    let mut col = 0;
+    for (i, g) in before.grapheme_indices(true).rev() {
+        if col + g.width() >= width {
             break;
         }
-        visible.push(*c);
-        used += w;
+        start = i;
+        col += g.width();
     }
-    let col = chars[start..cursor].iter().map(cw).sum::<usize>().min(u16::MAX as usize) as u16;
-    (visible, col)
+    let mut visible = before[start..].to_string();
+    let mut used = col;
+    for g in after.graphemes(true) {
+        used += g.width();
+        if used > width {
+            break;
+        }
+        visible.push_str(g);
+    }
+    (visible, col.min(u16::MAX as usize) as u16)
 }
 
 /// Cut `s` to at most `max_cols` display columns, ending in `…` when cut.
@@ -1682,7 +1758,7 @@ fn message_rows_joined(text: &str, width: usize) -> Vec<(String, Option<bool>)> 
 /// A message's rows, each with the byte ranges in it where the terms
 /// occur, found across row breaks: a phrase wrapped onto the next row is
 /// marked on both.
-pub fn message_rows_marked(text: &str, width: usize, terms: &[&str]) -> Vec<(String, Vec<(usize, usize)>)> {
+pub fn message_rows_marked(text: &str, width: usize, terms: &Terms) -> Vec<(String, Vec<(usize, usize)>)> {
     let rows = message_rows_joined(text, width);
     let mut out = Vec::with_capacity(rows.len());
     let mut i = 0;
@@ -1701,7 +1777,7 @@ pub fn message_rows_marked(text: &str, width: usize, terms: &[&str]) -> Vec<(Str
             starts.push(joined.len());
             joined.push_str(row);
         }
-        let hits = find_hits(&joined, terms);
+        let hits = terms.hits(&joined);
         for (k, (row, _)) in rows[i..j].iter().enumerate() {
             let (from, to) = (starts[k], starts[k] + row.len());
             let marks = hits
@@ -1774,53 +1850,14 @@ fn wrap_text_joined(text: &str, width: usize) -> Vec<(String, bool)> {
     result
 }
 
-/// Split text into spans, highlighting occurrences of any of `terms`
-/// (lowercase; matched case-insensitively). Where two terms overlap, the
-/// earlier one wins, then the longer.
+/// `text` as spans, where `terms` occur in `match_style`.
 fn highlight_spans(
     text: &str,
-    terms: &[&str],
+    terms: &Terms,
     base_style: Style,
     match_style: Style,
 ) -> Vec<Span<'static>> {
-    spans_for_hits(text, &find_hits(text, terms), base_style, match_style)
-}
-
-/// Byte ranges of `text` where the terms (lowercase) occur, ignoring case;
-/// the earliest first, the longest where two start together, none
-/// overlapping.
-fn find_hits(text: &str, terms: &[&str]) -> Vec<(usize, usize)> {
-    let terms: Vec<&str> = terms.iter().copied().filter(|t| !t.is_empty()).collect();
-    if terms.is_empty() {
-        return Vec::new();
-    }
-
-    // Folded like the terms (case and accents), with the byte in `text`
-    // each folded byte came from.
-    let (text_lower, lower_to_orig) = crate::fold::fold_with_origin(text);
-
-    let mut hits = Vec::new();
-    let mut last_end = 0;
-    let mut search_from = 0;
-    while search_from < text_lower.len() {
-        let next = terms
-            .iter()
-            .filter_map(|t| text_lower[search_from..].find(t).map(|p| (search_from + p, t.len())))
-            .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        let Some((start_lower, len)) = next else {
-            break;
-        };
-        let end_lower = start_lower + len;
-        let start_orig = lower_to_orig[start_lower];
-        let end_orig = lower_to_orig[end_lower];
-        search_from = end_lower;
-        if start_orig < last_end || start_orig == end_orig {
-            continue;
-        }
-        hits.push((start_orig, end_orig));
-        last_end = end_orig;
-    }
-    hits
+    spans_for_hits(text, &terms.hits(text), base_style, match_style)
 }
 
 /// `text` as spans, the byte ranges `hits` (sorted, not overlapping) in
@@ -1969,20 +2006,20 @@ mod tests {
     #[test]
     fn test_a_phrase_wrapped_onto_the_next_row_is_marked_on_both() {
         // Width 12: "then deploy" fills row 1, "caddy now" is row 2.
-        let rows = message_rows_marked("then deploy caddy now", 12, &["deploy caddy"]);
+        let rows = message_rows_marked("then deploy caddy now", 12, &Terms::new(&["deploy caddy"]));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "then deploy");
         assert_eq!(&rows[0].0[rows[0].1[0].0..rows[0].1[0].1], "deploy");
         assert_eq!(&rows[1].0[rows[1].1[0].0..rows[1].1[0].1], "caddy");
         // Cut mid-word (no spaces, as in CJK): the halves join without one.
-        let rows = message_rows_marked("日本語のテキスト", 8, &["語のテ"]);
+        let rows = message_rows_marked("日本語のテキスト", 8, &Terms::new(&["語のテ"]));
         let marked: String = rows
             .iter()
             .flat_map(|(row, marks)| marks.iter().map(move |&(a, b)| row[a..b].to_string()))
             .collect();
         assert_eq!(marked, "語のテ");
         // Separate lines of a message never join.
-        let rows = message_rows_marked("deploy\ncaddy", 40, &["deploy caddy"]);
+        let rows = message_rows_marked("deploy\ncaddy", 40, &Terms::new(&["deploy caddy"]));
         assert!(rows.iter().all(|(_, marks)| marks.is_empty()));
     }
 
@@ -1990,7 +2027,7 @@ mod tests {
     fn test_highlight_marks_accented_words_from_a_plain_query() {
         let base = Style::default();
         let hit = Style::default().fg(Color::Yellow);
-        let spans = highlight_spans("Στην Οδό, ΟΔΟΣ και café", &["οδο", "cafe"], base, hit);
+        let spans = highlight_spans("Στην Οδό, ΟΔΟΣ και café", &Terms::new(&["οδο", "cafe"]), base, hit);
         let marked: Vec<&str> = spans.iter().filter(|s| s.style == hit).map(|s| s.content.as_ref()).collect();
         assert_eq!(marked, ["Οδό", "ΟΔΟ", "café"]);
     }
@@ -2026,7 +2063,7 @@ mod tests {
     fn test_highlight_spans_multiple_terms() {
         let base = Style::default();
         let hit = Style::default().fg(Color::Yellow);
-        let spans = highlight_spans("Deploy Caddy, then deploy", &["caddy", "deploy"], base, hit);
+        let spans = highlight_spans("Deploy Caddy, then deploy", &Terms::new(&["caddy", "deploy"]), base, hit);
         let marked: Vec<&str> = spans
             .iter()
             .filter(|s| s.style == hit)
@@ -2036,7 +2073,7 @@ mod tests {
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, "Deploy Caddy, then deploy");
         // Overlapping terms: the longer one at the same spot wins.
-        let spans = highlight_spans("caddyfile", &["caddy", "caddyfile"], base, hit);
+        let spans = highlight_spans("caddyfile", &Terms::new(&["caddy", "caddyfile"]), base, hit);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].content, "caddyfile");
     }
@@ -2226,7 +2263,7 @@ mod tests {
     #[test]
     fn test_live_sessions_are_marked() {
         let mut app = sessions(2);
-        app.live.insert("id0".into(), crate::live::LiveSession { pid: 1, busy: false });
+        app.live.insert("id0".into(), crate::live::LiveSession { pid: 1, busy: false, background: false });
         let screen = render(&mut app, 140, 20);
         let row = screen.lines().find(|l| l.contains("▸")).unwrap();
         assert!(row.contains("▸ ●"), "got {:?}", row);
@@ -2244,6 +2281,103 @@ mod tests {
         app.confirm_delete = true;
         let screen = render(&mut app, 140, 20);
         assert!(screen.lines().last().unwrap().contains("DELETE"));
+    }
+
+    #[test]
+    fn test_a_prompt_too_small_to_read_is_not_answered() {
+        let mut app = sessions(3);
+        for (w, h) in [(80, 1), (80, 2), (80, 5), (20, 7), (80, 24)] {
+            app.confirm_delete = true;
+            app.prompt_seen = false;
+            let screen = render(&mut app, w, h);
+            assert!(screen.lines().last().unwrap().contains("DELETE"), "{}x{}:\n{}", w, h, screen);
+            assert!(app.prompt_seen);
+        }
+        app.prompt_seen = false;
+        render(&mut app, 19, 24);
+        assert!(!app.prompt_seen);
+        render(&mut app, 0, 0);
+        assert!(!app.prompt_seen);
+    }
+
+    #[test]
+    fn test_a_short_terminal_still_shows_what_is_typed() {
+        let mut app = sessions(3);
+        app.search_query = "needle".into();
+        assert!(!render(&mut app, 80, 7).contains("needle"), "the list needs the rows");
+        app.focus = Focus::Search;
+        assert!(render(&mut app, 80, 7).contains("needle"));
+        assert!(render(&mut app, 80, 4).contains("needle"));
+        app.focus = Focus::List;
+        assert!(render(&mut app, 80, 8).contains("needle"));
+        for h in 0..12 {
+            for w in 0..12 {
+                render(&mut app, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_notice_is_shown_whole() {
+        let mut app = sessions(3);
+        let notice = "Your pins file was damaged, so nothing is pinned now; it's kept as /a/rather/long/path/bookmarks.json.bad";
+        app.notice = Some(notice.to_string());
+        let screen = render(&mut app, 60, 24);
+        assert!(screen.contains("Your pins file") && screen.contains("bookmarks.json.bad"), "{}", screen);
+        app.confirm_delete = true;
+        assert!(render(&mut app, 60, 24).contains("DELETE"), "prompts come first");
+    }
+
+    #[test]
+    fn test_what_was_rewound_is_marked_off() {
+        let mut app = sessions(1);
+        app.focus = Focus::Preview;
+        let line = |t: &str, s| (t.to_string(), t.to_string(), s);
+        app.preview_lines = vec![
+            line("start", Speaker::User),
+            line("wrong way", Speaker::User),
+            line("going wrong", Speaker::Assistant),
+            line("right way", Speaker::User),
+        ].into();
+        app.preview_path = app.sessions[0].file_path.clone();
+        let rows = |app: &mut App| -> Vec<String> {
+            let screen = render(app, 70, 24);
+            let rows = screen.lines().map(|l| l.trim_matches(['│', ' ']).to_string());
+            rows.filter(|l| !l.is_empty()).collect()
+        };
+        let plain = rows(&mut app);
+        assert!(!plain.iter().any(|l| l.contains("rewound")));
+        let total = app.preview_total_rows;
+        app.preview_rewound.push(1..3);
+        let marked = rows(&mut app);
+        let at = |text: &str| marked.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{:?}", marked));
+        assert!(at("start") < at("rewound: no longer") && at("rewound: no longer") < at("wrong way"));
+        assert!(at("going wrong") < at("goes on here") && at("goes on here") < at("right way"));
+        assert_eq!(app.preview_total_rows, total, "in rows that were there");
+        app.preview_rewound = std::iter::once(0..1).collect();
+        assert!(rows(&mut app).iter().any(|l| l.contains("the conversation starts here")));
+    }
+
+    #[test]
+    fn test_nothing_found_names_the_flags() {
+        let mut app = sessions(0);
+        app.only = "--project web --recent 7d".into();
+        assert!(render(&mut app, 80, 24).contains("No sessions with --project web --recent 7d."));
+        app.only.clear();
+        assert!(render(&mut app, 80, 24).contains("No Claude Code sessions found"));
+    }
+
+    #[test]
+    fn test_background_sessions_are_named_so() {
+        let mut app = sessions(1);
+        app.live.insert("id0".into(), crate::live::LiveSession { pid: 1, busy: true, background: true });
+        assert!(render(&mut app, 160, 20).contains("working in the background"));
+        app.confirm_resume = Some(crate::app::AppAction::LaunchDangerously(0));
+        let screen = render(&mut app, 160, 20);
+        assert!(screen.lines().last().unwrap().contains("IN THE BACKGROUND  y open it as it runs"), "{}", screen);
+        app.confirm_resume = None;
+        app.confirm_delete = true;
+        assert!(render(&mut app, 160, 20).contains("running in the background"));
     }
 
     #[test]
@@ -2313,7 +2447,7 @@ mod tests {
             ("Wed Nov 11, 2026".into(), "wed nov 11, 2026".into(), Speaker::Day),
             ("nov plans".into(), "nov plans".into(), Speaker::User),
         ].into();
-        app.preview_session_id = "id0".into();
+        app.preview_path = app.sessions[0].file_path.clone();
         let screen = render(&mut app, 60, 20);
         let rule = screen.lines().find(|l| l.contains("Mon Nov 9, 2026")).unwrap();
         assert!(rule.contains("── Mon Nov 9, 2026 ────"), "{:?}", rule);
@@ -2344,7 +2478,7 @@ mod tests {
         let text = "İstanbul project";
         let base = Style::default();
         let mat = Style::default();
-        let spans = highlight_spans(text, &["istanbul"], base, mat);
+        let spans = highlight_spans(text, &Terms::new(&["istanbul"]), base, mat);
         // Should produce at least 2 spans (matched + remainder), not bail out.
         assert!(spans.len() >= 2, "got spans: {}", spans.len());
     }
