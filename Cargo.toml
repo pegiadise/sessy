@@ -1,8 +1,8 @@
 [package]
 name = "sessy"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
-rust-version = "1.86"
+rust-version = "1.88"
 description = "TUI session manager for Claude Code — browse, search, preview, and resume conversations"
 license = "MIT"
 homepage = "https://agileturtles.gr/en/products/sessy"
@@ -23,18 +23,18 @@ ratatui = "0.30"
 crossterm = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-bincode = { version = "2", default-features = false, features = ["std", "serde"] }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 rayon = "1.12"
 clap = { version = "4", features = ["derive"] }
 copypasta = "0.10"
 dirs = "7"
-chrono = "0.4"
+jiff = "1.1"
 memchr = "2"
 memmap2 = "0.9"
 regex = "1"
-toml = "1.1.6"
+toml = "1.2"
 unicode-width = "0.2"
-unicode-segmentation = "1.13"
+unicode-segmentation = "1.14"
 unicode-normalization = "0.1.26"
 
 [target.'cfg(unix)'.dependencies]

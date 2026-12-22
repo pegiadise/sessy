@@ -43,14 +43,23 @@ pub fn push_folded(c: char, out: &mut String) {
 
 /// `s` folded.
 pub fn fold(s: &str) -> String {
-    if s.is_ascii() {
-        return s.to_ascii_lowercase();
-    }
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        push_folded(c, &mut out);
-    }
+    fold_into(s, &mut out);
     out
+}
+
+/// Append `s`, folded, to `out`.
+pub fn fold_into(s: &str, out: &mut String) {
+    if s.is_ascii() {
+        let from = out.len();
+        out.push_str(s);
+        out[from..].make_ascii_lowercase();
+        return;
+    }
+    out.reserve(s.len());
+    for c in s.chars() {
+        push_folded(c, out);
+    }
 }
 
 /// `s` folded, and for each byte of the result (plus one past its end) the

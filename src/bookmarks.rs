@@ -2,11 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub fn bookmarks_path() -> PathBuf {
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("sessy");
-    std::fs::create_dir_all(&cache_dir).ok();
-    cache_dir.join("bookmarks.json")
+    crate::cache_dir::cache_dir().join("bookmarks.json")
 }
 
 pub fn load_bookmarks() -> HashSet<String> {
@@ -57,10 +53,7 @@ pub fn update(path: &Path, change: impl FnOnce(&mut HashSet<String>)) -> Option<
     let mut set = read(path)?;
     change(&mut set);
     if let Ok(json) = serde_json::to_string(&set) {
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = crate::cache_dir::write_private(path, json.as_bytes());
     }
     Some(set)
 }

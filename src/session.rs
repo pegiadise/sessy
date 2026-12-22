@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use crate::text_cache::Span;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionMeta {
     pub id: String,
     pub project: String,
@@ -12,16 +12,10 @@ pub struct SessionMeta {
     pub duration_secs: u64,
     pub timestamp: i64,
     pub file_size: u64,
-    /// Not a time any more (the name is kept so the cache stays readable by
-    /// older versions): a fingerprint of the transcript's and its
-    /// subagents' mtimes and sizes, compared to notice a change.
-    pub file_mtime: i64,
     pub file_path: PathBuf,
     pub cwd: String,
     pub message_count: u32,
     pub tickets: Vec<String>,
-    pub text_offset: u64,
-    pub text_len: u32,
     pub name_lc: String,
     pub title_lc: String,
     pub project_lc: String,
@@ -40,6 +34,22 @@ pub struct SessionMeta {
     pub prs: Vec<crate::parser::PrLink>,
     /// Latest "while you were away" recap, or empty.
     pub recap: String,
+    /// Run without anyone at the keyboard (`claude -p`, the Agent SDK).
+    pub headless: bool,
+    /// Where its search text is.
+    pub text: Vec<Span>,
+    pub subagents: Vec<SubagentText>,
+}
+
+/// A subagent's part of its session's search text.
+#[derive(Debug, Clone, Default)]
+pub struct SubagentText {
+    /// Its transcript, under the session's `subagents` folder.
+    pub name: String,
+    /// What it was asked to do, as written and folded.
+    pub description: String,
+    pub description_lc: String,
+    pub text: Vec<Span>,
 }
 
 impl SessionMeta {
@@ -106,10 +116,10 @@ pub fn extract_project_name(cwd: &str, home_dir: &str) -> String {
         return cwd.to_string();
     };
     for root in SOURCE_ROOTS {
-        if let Some(inner) = rest.strip_prefix(&format!("{}/", root)) {
-            if !inner.is_empty() {
-                return inner.to_string();
-            }
+        if let Some(inner) = rest.strip_prefix(&format!("{}/", root))
+            && !inner.is_empty()
+        {
+            return inner.to_string();
         }
     }
     rest.to_string()
@@ -260,13 +270,10 @@ mod tests {
             duration_secs: 0,
             timestamp: 0,
             file_size: 0,
-            file_mtime: 0,
             file_path: std::path::PathBuf::from("/tmp/x"),
             cwd: String::new(),
             message_count: 0,
             tickets: vec!["PROJ-1".into()],
-            text_offset: 100,
-            text_len: 50,
             name_lc: String::new(),
             title_lc: "title".into(),
             project_lc: "p".into(),
@@ -278,9 +285,9 @@ mod tests {
             changed_files_lc: String::new(),
             prs: vec![],
             recap: String::new(),
+            ..Default::default()
         };
         assert_eq!(m.tickets[0], "PROJ-1");
-        assert_eq!(m.text_offset, 100);
         assert_eq!(m.title_lc, "title");
     }
 }

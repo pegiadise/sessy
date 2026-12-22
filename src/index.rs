@@ -1,32 +1,36 @@
-use crate::session::SessionMeta;
-use crate::text_cache::{
-    append_text_cache, commit_text_cache, text_cache_path, write_text_cache_tmp, TextCache,
-};
+//! The index: what the session list shows and where each session's search
+//! text is, kept between runs so a start only reads what's new.
+//!
+//! The unit is the transcript file (a session's own, and each of its
+//! subagents'), read on from where it stopped when it has only grown. The
+//! cache folder holds `sessions.bin` (per file: how far it was read, what it
+//! said, where its text is) and `search-<id>.bin`, the text itself
+//! (`text_cache`), named in `sessions.bin` so the two can't be mismatched.
+//!
+//! `Indexer` brings it up to date in the background, handing the list over
+//! as it fills; it saves as it goes, so an early quit loses little.
+
+use crate::cache_dir::{cache_dir, write_private};
+use crate::parser::{Digest, Scanner};
+use crate::session::{SessionMeta, SubagentText};
+use crate::subagents::SubagentFile;
+use crate::text_cache::{push_span, Span, TextCache, TextWriter};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
-pub const INDEX_VERSION: u32 = 9;
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SessionIndex {
-    pub version: u32,
-    pub sessions: Vec<SessionMeta>,
-    /// Size of the `text.bin` written alongside this index. A mismatch on load
-    /// means the pair is out of sync (crash, or two instances racing), and the
-    /// recorded text offsets can't be trusted.
-    pub text_cache_len: u64,
-}
-
-pub fn index_cache_path() -> PathBuf {
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("sessy");
-    fs::create_dir_all(&cache_dir).ok();
-    cache_dir.join("index.bin")
-}
+/// Of `sessions.bin`. Bump it when `Cache` (or anything in it, `Scanner`
+/// included) changes, or what a scan finds: the next start reads everything
+/// again.
+const VERSION: u32 = 1;
+const MAGIC: &[u8; 8] = b"sessyidx";
+const INDEX_FILE: &str = "sessions.bin";
 
 /// Encode an absolute directory path the way Claude Code names project dirs:
 /// every non-alphanumeric character becomes `-` (not just `/` — dots,
@@ -55,14 +59,6 @@ pub fn claude_projects_dir() -> PathBuf {
     claude_config_dir().join("projects")
 }
 
-/// Index build progress, shared with whoever reports it: how many session
-/// files need a (re)scan and how many of those are done.
-#[derive(Debug, Default)]
-pub struct Progress {
-    pub total: std::sync::atomic::AtomicUsize,
-    pub done: std::sync::atomic::AtomicUsize,
-}
-
 /// Whether a `.jsonl` file in a project dir is a resumable session. Old
 /// Claude Code versions wrote subagent transcripts (`agent-<id>.jsonl`) next
 /// to the sessions; those can't be resumed.
@@ -74,711 +70,937 @@ fn is_session_file(path: &Path) -> bool {
             .is_some_and(|s| s.starts_with("agent-"))
 }
 
-/// bincode 2 with the `legacy` config writes the same bytes as bincode 1's
-/// `serialize`/`deserialize`, so caches written by older sessy builds still load.
-pub fn serialize_index(index: &SessionIndex) -> Vec<u8> {
-    bincode::serde::encode_to_vec(index, bincode::config::legacy()).unwrap_or_default()
-}
-
-pub fn deserialize_index(bytes: &[u8]) -> Option<SessionIndex> {
-    // A damaged file (or a layout change without a version bump) can read
-    // as a huge length; unlimited, decoding it aborts on the allocation,
-    // on every start. Limited, it's just a cache to rebuild.
-    const LIMIT: usize = 256 << 20;
-    let config = bincode::config::legacy().with_limit::<LIMIT>();
-    let (index, _): (SessionIndex, usize) =
-        bincode::serde::decode_from_slice(bytes, config).ok()?;
-    if index.version != INDEX_VERSION {
-        return None;
-    }
-    Some(index)
-}
-
-/// What a session's files look like now: the transcript's size and mtime,
-/// and its subagents'.
-struct FileStats {
+/// How far one transcript file has been read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Source {
+    /// The file's size and modification time (nanoseconds) when it was last
+    /// read; anything else now and it has changed.
     size: u64,
     mtime: i64,
-    /// What `SessionMeta::file_mtime` holds, compared to notice a change: a
-    /// hash of the transcript's and the subagents' mtimes (to the
-    /// nanosecond), the subagents' names and sizes, and their descriptions'
-    /// stamps.
-    changed: i64,
-    subagents: Vec<crate::subagents::SubagentFile>,
-}
-
-fn file_stats(path: &Path) -> Option<FileStats> {
-    let metadata = fs::metadata(path).ok()?;
-    let mtime = metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
-    let (subagents, dir_mtime) = crate::subagents::list(path);
-    let mut h = Fnv::default();
-    h.add(&crate::subagents::mtime_nanos(&metadata).to_le_bytes());
-    h.add(&dir_mtime.to_le_bytes());
-    for f in &subagents {
-        h.add(f.path.file_name().map_or(&[][..], |n| n.as_encoded_bytes()));
-        h.add(&f.size.to_le_bytes());
-        h.add(&f.mtime.to_le_bytes());
-        h.add(&f.meta.to_le_bytes());
-    }
-    Some(FileStats {
-        size: metadata.len(),
-        mtime,
-        changed: h.0 as i64,
-        subagents,
-    })
-}
-
-/// FNV-1a, for change checks (not security).
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Fnv(0xcbf29ce484222325)
-    }
-}
-
-impl Fnv {
-    fn add(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100000001b3);
-        }
-    }
-}
-
-/// The subagent files a text was built from: name, size, mtime, and its
-/// description file's stamp.
-fn fingerprint(files: &[crate::subagents::SubagentFile]) -> Vec<(String, u64, i64, i64)> {
-    files
-        .iter()
-        .map(|f| {
-            let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned());
-            (name.unwrap_or_default(), f.size, f.mtime, f.meta)
-        })
-        .collect()
-}
-
-/// Where a session's scan stopped, to carry on from there when only more
-/// was written (a session in use grows on every turn; a big one takes
-/// seconds to read whole). Kept in `resume.bin` next to the index, not in
-/// it, so the index stays readable by sessy versions that predate this.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Resume {
-    /// The cached text this goes with; anything else and it's ignored.
-    text_offset: u64,
-    text_len: u32,
-    /// Bytes of the transcript read (whole lines), and a hash of the bytes
-    /// just before that point, to notice a file rewritten rather than grown.
+    /// Read to its end then (not when stopped halfway).
+    complete: bool,
+    /// Bytes read, whole lines only, and a hash of the last of them, to tell
+    /// a file that has grown from one that was rewritten.
     scanned: u64,
-    tail_check: u64,
-    /// Bytes of the text that come from those lines.
-    main_len: u32,
-    /// The subagent files its subagent text was built from.
-    subagents: Vec<(String, u64, i64, i64)>,
-    scanner: crate::parser::Scanner,
+    check: u64,
+    /// Its search text.
+    text: Vec<Span>,
 }
 
-const RESUME_VERSION: u32 = 2;
-
-#[derive(Serialize, Deserialize)]
-struct ResumeFile {
-    version: u32,
-    sessions: std::collections::HashMap<PathBuf, Resume>,
-}
-
-fn resume_path(text_path: &Path) -> PathBuf {
-    text_path.with_file_name("resume.bin")
-}
-
-fn load_resume(path: &Path) -> std::collections::HashMap<PathBuf, Resume> {
-    const LIMIT: usize = 256 << 20;
-    let config = bincode::config::legacy().with_limit::<LIMIT>();
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| bincode::serde::decode_from_slice::<ResumeFile, _>(&bytes, config).ok())
-        .filter(|(f, _)| f.version == RESUME_VERSION)
-        .map(|(f, _)| f.sessions)
-        .unwrap_or_default()
-}
-
-fn save_resume(path: &Path, sessions: std::collections::HashMap<PathBuf, Resume>) {
-    let file = ResumeFile { version: RESUME_VERSION, sessions };
-    let Ok(bytes) = bincode::serde::encode_to_vec(&file, bincode::config::legacy()) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
-    if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
+impl Source {
+    /// Get ready for the file as it is now. Returns whether it has to be
+    /// read, from `scanned`: 0 when what was read before is no use (its text
+    /// goes to `dead`).
+    fn needs_reading(&mut self, path: &Path, size: u64, mtime: i64, dead: &mut Vec<Span>) -> bool {
+        if self.complete && self.size == size && self.mtime == mtime {
+            return false;
+        }
+        let grown = self.scanned > 0
+            && size >= self.scanned
+            && File::open(path).ok().and_then(|mut f| tail_check(&mut f, self.scanned)) == Some(self.check);
+        if !grown {
+            dead.append(&mut self.text);
+            *self = Source::default();
+        }
+        self.size = size;
+        self.mtime = mtime;
+        self.complete = false;
+        true
     }
 }
 
-/// FNV-1a of the (up to) 4 KB before byte `at` of `path`.
-fn tail_check(path: &Path, at: u64) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let from = at.saturating_sub(4096);
-    let mut file = fs::File::open(path).ok()?;
-    file.seek(SeekFrom::Start(from)).ok()?;
-    let mut buf = Vec::with_capacity((at - from) as usize);
-    file.take(at - from).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 != at - from {
-        return None;
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Subagent {
+    name: String,
+    /// Of the file its description comes from (see `SubagentFile::meta`).
+    stamp: i64,
+    description: String,
+    source: Source,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Entry {
+    path: PathBuf,
+    own: Source,
+    scanner: Scanner,
+    subagents: Vec<Subagent>,
+}
+
+impl Entry {
+    fn sources(&self) -> impl Iterator<Item = &Source> {
+        std::iter::once(&self.own).chain(self.subagents.iter().map(|s| &s.source))
     }
-    let mut h = Fnv::default();
-    h.add(&buf);
-    Some(h.0)
-}
 
-/// Read a session whole: its metadata, its search text (its own, then its
-/// subagents'), and where to carry on next time.
-fn scan_full(path: &Path, stats: &FileStats) -> Option<(SessionMeta, Vec<u8>, Option<Resume>)> {
-    let part = crate::parser::scan_from(path, crate::parser::Scanner::default(), 0)?;
-    let scan = part.current.result()?;
-    let mut text = part.text.into_bytes();
-    text.extend_from_slice(crate::subagents::search_text(&stats.subagents).as_bytes());
-    let resume = tail_check(path, part.scanned).map(|tail_check| Resume {
-        text_offset: 0,
-        text_len: 0,
-        scanned: part.scanned,
-        tail_check,
-        main_len: part.text_complete as u32,
-        subagents: fingerprint(&stats.subagents),
-        scanner: part.resumable,
-    });
-    let meta = session_meta(path, stats, scan, text.len())?;
-    Some((meta, text, resume))
-}
-
-/// Carry on reading a session from where `resume` stopped, reusing its
-/// cached text (`old`): `None` when that isn't safe (the transcript was
-/// rewritten, not just added to), and it has to be read whole.
-fn scan_resumed(
-    path: &Path,
-    stats: &FileStats,
-    cached: &SessionMeta,
-    resume: &Resume,
-    old: &[u8],
-) -> Option<(SessionMeta, Vec<u8>, Option<Resume>)> {
-    let main_len = resume.main_len as usize;
-    if resume.text_offset != cached.text_offset
-        || resume.text_len != cached.text_len
-        || old.len() != cached.text_len as usize
-        || main_len > old.len()
-        || stats.size < resume.scanned
-        || tail_check(path, resume.scanned)? != resume.tail_check
-    {
-        return None;
+    fn sources_mut(&mut self) -> impl Iterator<Item = &mut Source> {
+        std::iter::once(&mut self.own).chain(self.subagents.iter_mut().map(|s| &mut s.source))
     }
-    let part = crate::parser::scan_from(path, resume.scanner.clone(), resume.scanned)?;
-    let scan = part.current.result()?;
-    let subagents = fingerprint(&stats.subagents);
-    let mut text = Vec::with_capacity(old.len() + part.text.len());
-    text.extend_from_slice(&old[..main_len]);
-    text.extend_from_slice(part.text.as_bytes());
-    if subagents == resume.subagents {
-        // The old subagent text, past the main text (and any unfinished
-        // last line read then).
-        let split = main_len + crate::subagents::split(&old[main_len..]);
-        text.extend_from_slice(&old[split..]);
-    } else {
-        text.extend_from_slice(crate::subagents::search_text(&stats.subagents).as_bytes());
+
+    /// The session as the list has it; `None` when there's nothing to list
+    /// (no prompt in it, not even a command).
+    fn session(&self, home: &str) -> Option<SessionMeta> {
+        let scan = self.scanner.result()?;
+        let id = self.path.file_stem()?.to_str()?.to_string();
+        let project = crate::session::extract_project_name(&scan.head.cwd, home);
+        let (last_message, last_timestamp, rename) = scan
+            .tail
+            .map(|t| (t.last_human_message, t.last_timestamp, t.rename))
+            .unwrap_or_default();
+        // When it was last active: its last timestamped entry. Claude Code
+        // also appends bookkeeping (costs, the last prompt) later without
+        // one, which moves the mtime weeks after the conversation ended.
+        let timestamp = crate::dates::parse_timestamp(&last_timestamp)
+            .unwrap_or(self.own.mtime / 1_000_000_000);
+        // Headline priority: an explicit /rename wins, then Claude's AI
+        // title, then the random word-slug, then nothing.
+        let name = [rename, scan.ai_title, scan.head.slug]
+            .into_iter()
+            .find(|n| !n.is_empty())
+            .unwrap_or_default();
+        // A detached HEAD says nothing.
+        let branch = if scan.head.branch == "HEAD" { String::new() } else { scan.head.branch };
+        // Folded like the search text (`fold`: case and accents).
+        use crate::fold::fold;
+        Some(SessionMeta {
+            id,
+            name_lc: fold(&name),
+            title_lc: fold(&scan.head.title),
+            project_lc: fold(&project),
+            branch_lc: fold(&branch),
+            changed_files_lc: fold(&scan.changed_files.join("\n")),
+            project,
+            branch,
+            name,
+            title: scan.head.title,
+            last_message,
+            duration_secs: compute_duration(&scan.head.first_timestamp, &last_timestamp),
+            timestamp,
+            file_size: self.own.size,
+            file_path: self.path.clone(),
+            cwd: scan.head.cwd,
+            message_count: scan.message_count,
+            tickets: scan.tickets,
+            permission_mode: scan.permission_mode,
+            cc_version: scan.cc_version,
+            skills: scan.skills,
+            changed_files: scan.changed_files,
+            prs: scan.prs,
+            recap: scan.recap,
+            headless: scan.headless,
+            text: self.own.text.clone(),
+            subagents: self
+                .subagents
+                .iter()
+                .map(|s| SubagentText {
+                    name: s.name.clone(),
+                    description_lc: fold(&s.description),
+                    description: s.description.clone(),
+                    text: s.source.text.clone(),
+                })
+                .collect(),
+        })
     }
-    let resume = tail_check(path, part.scanned).map(|tail_check| Resume {
-        text_offset: 0,
-        text_len: 0,
-        scanned: part.scanned,
-        tail_check,
-        main_len: (main_len + part.text_complete) as u32,
-        subagents,
-        scanner: part.resumable,
-    });
-    let meta = session_meta(path, stats, scan, text.len())?;
-    Some((meta, text, resume))
-}
-
-/// Scan one session file whole (tests).
-#[cfg(test)]
-pub fn scan_session_file(path: &Path) -> Option<(SessionMeta, Vec<u8>)> {
-    let stats = file_stats(path)?;
-    scan_full(path, &stats).map(|(meta, text, _)| (meta, text))
-}
-
-fn session_meta(
-    path: &Path,
-    stats: &FileStats,
-    scan: crate::parser::ScanResult,
-    text_len: usize,
-) -> Option<SessionMeta> {
-    let file_size = stats.size;
-    let file_mtime = stats.mtime;
-    let id = path.file_stem()?.to_str()?.to_string();
-    let home_dir = dirs::home_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let project = crate::session::extract_project_name(&scan.head.cwd, &home_dir);
-
-    let (last_message, duration_secs, rename) = if let Some(tail) = &scan.tail {
-        let duration = compute_duration(&scan.head.first_timestamp, &tail.last_timestamp);
-        (tail.last_human_message.clone(), duration, tail.rename.clone())
-    } else {
-        (String::new(), 0, String::new())
-    };
-    // When it was last active: its last timestamped entry. Claude Code also
-    // appends bookkeeping (costs, the last prompt) later without one, which
-    // moves the mtime weeks after the conversation ended.
-    let last_active = scan
-        .tail
-        .as_ref()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t.last_timestamp).ok())
-        .map_or(file_mtime, |t| t.timestamp());
-
-    // Headline priority: an explicit /rename wins, then Claude's AI title,
-    // then the random word-slug, then nothing.
-    let name = if !rename.is_empty() {
-        rename
-    } else if !scan.ai_title.is_empty() {
-        scan.ai_title.clone()
-    } else if !scan.head.slug.is_empty() {
-        scan.head.slug.clone()
-    } else {
-        String::new()
-    };
-
-    let branch = if scan.head.branch == "HEAD" {
-        String::new()
-    } else {
-        scan.head.branch.clone()
-    };
-
-    // Folded like the search text (`fold`: case and accents).
-    use crate::fold::fold;
-    let name_lc = fold(&name);
-    let title_lc = fold(&scan.head.title);
-    let project_lc = fold(&project);
-    let branch_lc = fold(&branch);
-    let changed_files_lc = fold(&scan.changed_files.join("\n"));
-
-    let meta = SessionMeta {
-        id,
-        project,
-        branch,
-        name,
-        title: scan.head.title,
-        last_message,
-        duration_secs,
-        timestamp: last_active,
-        file_size,
-        // The check for changes: subagents' too.
-        file_mtime: stats.changed,
-        file_path: path.to_path_buf(),
-        cwd: scan.head.cwd,
-        message_count: scan.message_count,
-        tickets: scan.tickets,
-        text_offset: 0, // filled in finalize step
-        text_len: text_len as u32,
-        name_lc,
-        title_lc,
-        project_lc,
-        branch_lc,
-        permission_mode: scan.permission_mode,
-        cc_version: scan.cc_version,
-        skills: scan.skills,
-        changed_files: scan.changed_files,
-        changed_files_lc,
-        prs: scan.prs,
-        recap: scan.recap,
-    };
-    Some(meta)
 }
 
 fn compute_duration(first: &str, last: &str) -> u64 {
-    use chrono::DateTime;
-    let parse = |s: &str| -> Option<i64> {
-        DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.timestamp())
-    };
-    match (parse(first), parse(last)) {
+    use crate::dates::parse_timestamp;
+    match (parse_timestamp(first), parse_timestamp(last)) {
         (Some(a), Some(b)) if b >= a => (b - a) as u64,
         _ => 0,
     }
 }
 
-/// One session after the scan: still as cached (its text already in
-/// `text.bin` at its recorded offset), or (re)scanned with its text. Either
-/// way with where its scan can carry on from.
-enum Scanned {
-    Reused(SessionMeta, Option<Resume>),
-    Fresh(SessionMeta, Vec<u8>, Option<Resume>),
+/// What `sessions.bin` holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cache {
+    /// Which `search-<id>.bin` the text is in, and how much of that file
+    /// counts.
+    text_id: u64,
+    text_len: u64,
+    entries: Vec<Entry>,
+    /// Text of deleted and rewritten transcripts, still to be wiped.
+    dead: Vec<Span>,
 }
 
-/// Build the index from the session files, reusing `cached` for files that
-/// haven't changed. Returns the index and whether it differs from `cached`
-/// (i.e. needs saving).
-///
-/// `text.bin` is only appended to: unchanged sessions keep their bytes and
-/// offsets, new and changed ones go on the end. It's rewritten from scratch
-/// (compacting away text of changed and deleted sessions) when that dead
-/// text outweighs the live text, or when appending isn't safe.
-pub fn build_index(
-    cached: Option<SessionIndex>,
-    force_rebuild: bool,
-    progress: Option<&Progress>,
-) -> (SessionIndex, bool) {
-    build_index_at(
-        &claude_projects_dir(),
-        &text_cache_path(),
-        cached,
-        force_rebuild,
-        progress,
-    )
-}
-
-/// `build_index` over an explicit projects directory and `text.bin`.
-fn build_index_at(
-    projects_dir: &Path,
-    text_path: &Path,
-    cached: Option<SessionIndex>,
-    force_rebuild: bool,
-    progress: Option<&Progress>,
-) -> (SessionIndex, bool) {
-    // No (readable) projects folder: nothing to list, and nothing to save
-    // either — an empty index would throw away the cache for the next run.
-    if fs::read_dir(projects_dir).is_err() {
-        let empty = SessionIndex {
-            version: INDEX_VERSION,
-            sessions: vec![],
-            text_cache_len: 0,
-        };
-        return (empty, false);
+impl Cache {
+    fn read(dir: &Path) -> Option<Self> {
+        let bytes = fs::read(dir.join(INDEX_FILE)).ok()?;
+        let rest = bytes.strip_prefix(MAGIC)?;
+        let (version, rest) = rest.split_first_chunk::<4>()?;
+        if u32::from_le_bytes(*version) != VERSION {
+            return None;
+        }
+        postcard::from_bytes(rest).ok()
     }
 
-    // Open the previous text.bin so we can reuse bytes for unchanged sessions.
-    let prev_text = TextCache::open(text_path);
-    // The cached offsets only mean something for the text.bin they were
-    // written with.
-    let cached = cached.filter(|c| !force_rebuild && prev_text.len() as u64 == c.text_cache_len);
+    fn write(&self, dir: &Path) -> std::io::Result<()> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        let bytes = postcard::to_extend(self, bytes).map_err(std::io::Error::other)?;
+        write_private(&dir.join(INDEX_FILE), &bytes)
+    }
 
-    let cache_map: std::collections::HashMap<PathBuf, &SessionMeta> = cached
-        .as_ref()
-        .map(|idx| idx.sessions.iter().map(|s| (s.file_path.clone(), s)).collect())
-        .unwrap_or_default();
+    fn sessions(&self) -> Vec<SessionMeta> {
+        let home = dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut sessions: Vec<SessionMeta> =
+            self.entries.iter().filter_map(|e| e.session(&home)).collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.timestamp));
+        sessions
+    }
+}
 
-    let mut file_entries: Vec<PathBuf> = Vec::new();
-    if let Ok(project_dirs) = fs::read_dir(projects_dir) {
-        for proj_entry in project_dirs.flatten() {
-            if !proj_entry.file_type().is_ok_and(|t| t.is_dir()) {
+fn text_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("search-{:016x}.bin", id))
+}
+
+/// A name for a new text file.
+fn new_text_id() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    nanos ^ (u64::from(std::process::id()) << 40)
+}
+
+/// Hash (FNV-1a) of the (up to) 4 KB before byte `at`.
+fn tail_check(file: &mut File, at: u64) -> Option<u64> {
+    let from = at.saturating_sub(4096);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    file.take(at - from).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 == at - from).then(|| {
+        buf.iter().fold(0xcbf29ce484222325, |h: u64, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    })
+}
+
+/// How far the index is, for whoever shows it.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Another sessy is indexing; this one goes on when that's done.
+    pub waiting: AtomicBool,
+    /// Bytes to read, and read.
+    pub total: AtomicU64,
+    pub done: AtomicU64,
+}
+
+impl Progress {
+    pub fn percent(&self) -> u64 {
+        let total = self.total.load(Ordering::Relaxed).max(1);
+        (self.done.load(Ordering::Relaxed) * 100 / total).min(100)
+    }
+}
+
+/// The sessions known so far.
+pub struct Update {
+    /// Newest first.
+    pub sessions: Vec<SessionMeta>,
+    pub text: TextCache,
+    /// Nothing more to come.
+    pub finished: bool,
+    /// Why the cache can't be written; what a conversation says can't be
+    /// searched then.
+    pub error: Option<String>,
+}
+
+/// Where the transcripts and the cache are.
+#[derive(Debug, Clone)]
+pub struct Index {
+    projects: PathBuf,
+    cache: PathBuf,
+    /// Bytes of a file read at a time.
+    batch: usize,
+    /// How often what's read so far is saved.
+    save_every: Duration,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self { projects: claude_projects_dir(), cache: cache_dir(), batch: 8 << 20, save_every: Duration::from_secs(3) }
+    }
+}
+
+impl Index {
+    /// The sessions as of the last run.
+    pub fn cached(&self) -> Option<Update> {
+        // Another instance may move the text to a new file between reading
+        // the one and opening the other.
+        (0..3).find_map(|_| {
+            let cache = Cache::read(&self.cache)?;
+            let text = TextCache::open(&text_path(&self.cache, cache.text_id));
+            (text.len() >= cache.text_len).then(|| Update {
+                sessions: cache.sessions(),
+                text,
+                finished: false,
+                error: None,
+            })
+        })
+    }
+
+    /// The cache folder holds an index only versions before 1.7 can read.
+    pub fn is_from_an_older_version(&self) -> bool {
+        self.cache.join("index.bin").exists() && !self.cache.join(INDEX_FILE).exists()
+    }
+
+    /// Bring the index up to date (from nothing, with `rebuild`), giving
+    /// `publish` the sessions every so often, and at the end. Once `stop` is
+    /// set it saves what it has and returns.
+    pub fn refresh(
+        &self,
+        rebuild: bool,
+        progress: &Progress,
+        stop: &AtomicBool,
+        publish: &mut dyn FnMut(Update),
+    ) {
+        let _lock = lock_cache(&self.cache, progress);
+        let Some(files) = self.files() else {
+            // No (readable) projects folder: nothing to list, and nothing to
+            // save either; an empty index would throw the cache away.
+            publish(Update {
+                sessions: Vec::new(),
+                text: TextCache::default(),
+                finished: true,
+                error: None,
+            });
+            return;
+        };
+        let mut run = Run::start(self, rebuild);
+        let jobs = run.plan(files);
+        progress.total.store(jobs.iter().map(|j| j.bytes).sum(), Ordering::Relaxed);
+        run.read(&jobs, progress, stop, publish);
+        if stop.load(Ordering::Relaxed) {
+            run.save();
+            return;
+        }
+        run.tidy();
+        publish(run.update(true));
+    }
+
+    /// Every session's transcript, newest first, with its subagents'.
+    /// `None` without a projects folder.
+    fn files(&self) -> Option<Vec<Found>> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for project in fs::read_dir(&self.projects).ok()?.flatten() {
+            if !project.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let proj_dir = proj_entry.path();
-            if let Ok(files) = fs::read_dir(&proj_dir) {
-                for file_entry in files.flatten() {
-                    let path = file_entry.path();
-                    if is_session_file(&path) && path.is_file() {
-                        file_entries.push(path);
-                    }
+            if let Ok(files) = fs::read_dir(project.path()) {
+                // (The cache can't hold a path that isn't text.)
+                paths.extend(
+                    files
+                        .flatten()
+                        .map(|f| f.path())
+                        .filter(|p| is_session_file(p) && p.to_str().is_some()),
+                );
+            }
+        }
+        let mut files: Vec<Found> = paths
+            .into_par_iter()
+            .filter_map(|path| {
+                let meta = fs::metadata(&path).ok().filter(|m| m.is_file())?;
+                Some(Found {
+                    size: meta.len(),
+                    mtime: crate::subagents::mtime_nanos(&meta),
+                    subagents: crate::subagents::list(&path),
+                    path,
+                })
+            })
+            .collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.mtime));
+        Some(files)
+    }
+}
+
+/// A session's files as they are on disk.
+struct Found {
+    path: PathBuf,
+    size: u64,
+    mtime: i64,
+    subagents: Vec<SubagentFile>,
+}
+
+/// A transcript file with something new in it.
+struct Job {
+    /// Whose it is: the entry, and which of its subagents (`None`: its own).
+    entry: usize,
+    subagent: Option<usize>,
+    path: PathBuf,
+    /// Where to read on from, and the hash of what comes before that.
+    from: u64,
+    check: u64,
+    /// How much there is to read.
+    bytes: u64,
+    /// Where the session's scan stopped (not needed for a subagent's file).
+    scanner: Scanner,
+}
+
+/// What was read of a job's file since the last part.
+struct Part {
+    entry: usize,
+    subagent: Option<usize>,
+    text: String,
+    /// `None` when nothing (more) could be read.
+    read_to: Option<ReadTo>,
+    /// Bytes this accounts for, for the progress shown.
+    bytes: u64,
+    complete: bool,
+}
+
+struct ReadTo {
+    scanned: u64,
+    check: u64,
+    scanner: Scanner,
+}
+
+/// One go at bringing the cache up to date, holding its lock.
+struct Run {
+    dir: PathBuf,
+    batch: usize,
+    save_every: Duration,
+    cache: Cache,
+    /// `None` once writing failed: `error` says why, and nothing more is
+    /// saved.
+    writer: Option<TextWriter>,
+    error: Option<String>,
+    /// Differs from what's on disk.
+    changed: bool,
+}
+
+impl Run {
+    fn start(index: &Index, rebuild: bool) -> Self {
+        let dir = index.cache.clone();
+        let known = (!rebuild).then(|| Cache::read(&dir)).flatten().and_then(|cache| {
+            let path = text_path(&dir, cache.text_id);
+            let whole = fs::metadata(&path).is_ok_and(|m| m.len() >= cache.text_len);
+            let writer = whole.then(|| TextWriter::open(&path, cache.text_len).ok()).flatten()?;
+            Some((cache, writer))
+        });
+        let (cache, writer, error, changed) = match known {
+            Some((cache, writer)) => (cache, Some(writer), None, false),
+            None => {
+                let text_id = new_text_id();
+                let cache = Cache { text_id, ..Default::default() };
+                match TextWriter::create(&text_path(&dir, text_id)) {
+                    Ok(writer) => (cache, Some(writer), None, true),
+                    Err(e) => (cache, None, Some(e.to_string()), true),
                 }
             }
-        }
-    }
-
-    // Where each cached session's scan stopped (only with a usable cache:
-    // carrying on needs its text).
-    let resume_file = resume_path(text_path);
-    let mut resumes = if cached.is_some() {
-        load_resume(&resume_file)
-    } else {
-        std::collections::HashMap::new()
-    };
-
-    let stats: Vec<(PathBuf, FileStats)> = file_entries
-        .into_par_iter()
-        .filter_map(|path| file_stats(&path).map(|st| (path, st)))
-        .collect();
-
-    // Count what needs a rescan up front so progress can show a total.
-    let unchanged = |path: &PathBuf, st: &FileStats| {
-        cache_map
-            .get(path)
-            .is_some_and(|c| c.file_mtime == st.changed && c.file_size == st.size)
-    };
-    if let Some(p) = progress {
-        let stale = stats.iter().filter(|(path, st)| !unchanged(path, st)).count();
-        p.total.store(stale, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    // For each file: reuse the cached meta (and its text in place), carry
-    // on its scan from where it stopped, or read it whole.
-    let scanned: Vec<Scanned> = stats
-        .par_iter()
-        .filter_map(|(path, st)| {
-            let cached_entry = cache_map.get(path);
-            let resume = resumes.get(path);
-            if unchanged(path, st) {
-                return cached_entry.map(|c| Scanned::Reused((*c).clone(), resume.cloned()));
-            }
-            let resumed = cached_entry.zip(resume).and_then(|(c, r)| {
-                scan_resumed(path, st, c, r, prev_text.slice(c.text_offset, c.text_len))
-            });
-            let result = resumed.or_else(|| scan_full(path, st));
-            if let Some(p) = progress {
-                p.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            result.map(|(m, t, r)| Scanned::Fresh(m, t, r))
-        })
-        .collect();
-    resumes.clear();
-
-    let reused = scanned.iter().filter(|s| matches!(s, Scanned::Reused(..))).count();
-    let cached_count = cached.as_ref().map_or(0, |c| c.sessions.len());
-    let cached_len = cached.as_ref().map_or(0, |c| c.text_cache_len);
-    if cached.is_some() && reused == scanned.len() && reused == cached_count {
-        // Nothing new, changed or gone: the cache on disk is already right.
-        let sessions = scanned
-            .into_iter()
-            .filter_map(|s| match s {
-                Scanned::Reused(m, _) => Some(m),
-                Scanned::Fresh(..) => None,
-            })
-            .collect();
-        let index = SessionIndex {
-            version: INDEX_VERSION,
-            sessions,
-            text_cache_len: cached_len,
         };
-        return (index, false);
+        let (batch, save_every) = (index.batch, index.save_every);
+        Self { dir, batch, save_every, cache, writer, error, changed }
     }
 
-    let fresh_bytes: u64 = scanned
-        .iter()
-        .map(|s| match s {
-            Scanned::Fresh(_, t, _) => t.len() as u64,
-            Scanned::Reused(..) => 0,
-        })
-        .sum();
-    let live_bytes: u64 = fresh_bytes
-        + scanned
-            .iter()
-            .map(|s| match s {
-                Scanned::Reused(m, _) => m.text_len as u64,
-                Scanned::Fresh(..) => 0,
-            })
-            .sum::<u64>();
-
-    // Append when the result stays at least half live text.
-    if cached.is_some() && live_bytes * 2 >= cached_len + fresh_bytes {
-        let chunks: Vec<&[u8]> = scanned
-            .iter()
-            .filter_map(|s| match s {
-                Scanned::Fresh(_, t, _) => Some(t.as_slice()),
-                Scanned::Reused(..) => None,
-            })
+    /// Match the cache up with the files there are now. Returns what has to
+    /// be read: the sessions' own transcripts first (the list needs those),
+    /// newest first, then their subagents' (only searching does).
+    fn plan(&mut self, files: Vec<Found>) -> Vec<Job> {
+        let mut known: HashMap<PathBuf, Entry> = std::mem::take(&mut self.cache.entries)
+            .into_iter()
+            .map(|e| (e.path.clone(), e))
             .collect();
-        if let Ok(offsets) = append_text_cache(text_path, cached_len, &chunks) {
-            let mut offsets = offsets.into_iter();
-            let sessions = scanned
-                .into_iter()
-                .map(|s| match s {
-                    Scanned::Reused(m, r) => (m, r),
-                    Scanned::Fresh(mut m, _, r) => {
-                        if let Some((offset, len)) = offsets.next() {
-                            m.text_offset = offset;
-                            m.text_len = len;
-                        }
-                        (m, r)
-                    }
-                })
-                .collect();
-            return finish(sessions, cached_len + fresh_bytes, &resume_file);
-        }
-        // Appending failed (another instance got there first?): rewrite,
-        // copying from the mapping of the file the offsets belong to.
-        return rewrite_text_cache(scanned, prev_text, text_path);
-    }
-
-    rewrite_text_cache(scanned, prev_text, text_path)
-}
-
-/// Write a fresh, compact `text.bin` (reused sessions' text copied from
-/// `prev_text`) and the index pointing into it.
-fn rewrite_text_cache(
-    scanned: Vec<Scanned>,
-    prev_text: TextCache,
-    text_path: &Path,
-) -> (SessionIndex, bool) {
-    let chunks: Vec<&[u8]> = scanned
-        .iter()
-        .map(|s| match s {
-            Scanned::Reused(m, _) => prev_text.slice(m.text_offset, m.text_len),
-            Scanned::Fresh(_, t, _) => t.as_slice(),
-        })
-        .collect();
-    let written = write_text_cache_tmp(text_path, &chunks);
-    // Windows can't replace a file that's still mapped.
-    drop(chunks);
-    drop(prev_text);
-    let offsets = written.and_then(|(tmp, offsets)| {
-        commit_text_cache(&tmp, text_path)?;
-        Ok(offsets)
-    });
-    let metas = scanned.into_iter().map(|s| match s {
-        Scanned::Reused(m, r) | Scanned::Fresh(m, _, r) => (m, r),
-    });
-    let offsets = match offsets {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("sessy: failed to write text cache: {}", e);
-            // Without text.bin, full-text search just finds nothing; keep the
-            // sessions browsable. An impossible cache length forces a rescan
-            // next time.
-            let sessions = metas
-                .map(|(mut meta, _)| {
-                    meta.text_offset = 0;
-                    meta.text_len = 0;
-                    meta
-                })
-                .collect();
-            let index = SessionIndex {
-                version: INDEX_VERSION,
-                sessions,
-                text_cache_len: u64::MAX,
-            };
-            return (index, true);
-        }
-    };
-
-    let text_cache_len = offsets
-        .last()
-        .map(|&(offset, len)| offset + len as u64)
-        .unwrap_or(0);
-    let sessions = metas
-        .zip(offsets)
-        .map(|((mut meta, resume), (offset, len))| {
-            meta.text_offset = offset;
-            meta.text_len = len;
-            (meta, resume)
-        })
-        .collect();
-    finish(sessions, text_cache_len, &resume_path(text_path))
-}
-
-/// The index for `sessions` (their text in place), with where each one's
-/// scan stopped saved for next time, pointing at that text.
-fn finish(
-    sessions: Vec<(SessionMeta, Option<Resume>)>,
-    text_cache_len: u64,
-    resume_file: &Path,
-) -> (SessionIndex, bool) {
-    let mut resumes = std::collections::HashMap::new();
-    let sessions = sessions
-        .into_iter()
-        .map(|(meta, resume)| {
-            if let Some(mut r) = resume {
-                r.text_offset = meta.text_offset;
-                r.text_len = meta.text_len;
-                resumes.insert(meta.file_path.clone(), r);
+        let dead = &mut self.cache.dead;
+        let mut own_jobs = Vec::new();
+        let mut subagent_jobs = Vec::new();
+        for (i, file) in files.into_iter().enumerate() {
+            let mut entry = known.remove(&file.path).unwrap_or_default();
+            entry.path = file.path;
+            if entry.own.needs_reading(&entry.path, file.size, file.mtime, dead) {
+                if entry.own.scanned == 0 {
+                    entry.scanner = Scanner::default();
+                }
+                own_jobs.push(Job {
+                    entry: i,
+                    subagent: None,
+                    path: entry.path.clone(),
+                    from: entry.own.scanned,
+                    check: entry.own.check,
+                    bytes: file.size - entry.own.scanned,
+                    scanner: entry.scanner.clone(),
+                });
             }
-            meta
-        })
-        .collect();
-    save_resume(resume_file, resumes);
-    let index = SessionIndex {
-        version: INDEX_VERSION,
-        sessions,
-        text_cache_len,
+            let mut subagents: HashMap<String, Subagent> = std::mem::take(&mut entry.subagents)
+                .into_iter()
+                .map(|s| (s.name.clone(), s))
+                .collect();
+            for (n, found) in file.subagents.into_iter().enumerate() {
+                let mut subagent = subagents.remove(&found.name).unwrap_or_default();
+                subagent.name = found.name;
+                if subagent.stamp != found.meta {
+                    subagent.stamp = found.meta;
+                    subagent.description = crate::subagents::description(&found.path);
+                    self.changed = true;
+                }
+                if subagent.source.needs_reading(&found.path, found.size, found.mtime, dead) {
+                    subagent_jobs.push(Job {
+                        entry: i,
+                        subagent: Some(n),
+                        path: found.path,
+                        from: subagent.source.scanned,
+                        check: subagent.source.check,
+                        bytes: found.size - subagent.source.scanned,
+                        scanner: Scanner::default(),
+                    });
+                }
+                entry.subagents.push(subagent);
+            }
+            for gone in subagents.into_values() {
+                dead.extend(gone.source.text);
+                self.changed = true;
+            }
+            self.cache.entries.push(entry);
+        }
+        for gone in known.into_values() {
+            dead.extend(gone.sources().flat_map(|s| s.text.iter().copied()));
+            self.changed = true;
+        }
+        own_jobs.append(&mut subagent_jobs);
+        own_jobs
+    }
+
+    /// Read `jobs`, several at once, putting what they say in the cache.
+    fn read(
+        &mut self,
+        jobs: &[Job],
+        progress: &Progress,
+        stop: &AtomicBool,
+        publish: &mut dyn FnMut(Update),
+    ) {
+        /// How often to show what's there.
+        const PUBLISH: Duration = Duration::from_millis(500);
+        if jobs.is_empty() {
+            return;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // A big file's lines are shared out over a pool of their own, so a
+        // search meanwhile doesn't queue behind them.
+        let pool = jobs
+            .iter()
+            .any(|j| j.bytes as usize > SHARE_OUT)
+            .then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok())
+            .flatten();
+        let next = AtomicUsize::new(0);
+        let batch = self.batch;
+        std::thread::scope(|scope| {
+            // Bounded: reading waits when writing can't keep up, instead of
+            // filling the memory.
+            let (tx, rx) = mpsc::sync_channel::<Part>(threads);
+            for _ in 0..threads.min(jobs.len()) {
+                let tx = tx.clone();
+                let (next, pool) = (&next, pool.as_ref());
+                scope.spawn(move || {
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let mut send = |part| !stop.load(Ordering::Relaxed) && tx.send(part).is_ok();
+                        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            read_job(job, batch, pool, &mut send)
+                        }));
+                        // A transcript that trips a parser bug keeps what was
+                        // read of it, and isn't tried again until it grows.
+                        if read.is_err() {
+                            send(Part::nothing(job, true));
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            let mut published = Instant::now();
+            let mut saved = Instant::now();
+            for part in rx {
+                progress.done.fetch_add(part.bytes, Ordering::Relaxed);
+                self.take(part);
+                if published.elapsed() >= PUBLISH {
+                    publish(self.update(false));
+                    published = Instant::now();
+                }
+                if saved.elapsed() >= self.save_every {
+                    self.save();
+                    saved = Instant::now();
+                }
+            }
+        });
+    }
+
+    fn take(&mut self, part: Part) {
+        self.changed = true;
+        let span = match self.writer.as_mut().map(|w| w.append(part.text.as_bytes())) {
+            Some(Ok(span)) => span,
+            Some(Err(e)) => {
+                self.error = Some(e.to_string());
+                self.writer = None;
+                Span::default()
+            }
+            None => Span::default(),
+        };
+        let Some(entry) = self.cache.entries.get_mut(part.entry) else {
+            return;
+        };
+        let source = match part.subagent {
+            None => &mut entry.own,
+            Some(n) => match entry.subagents.get_mut(n) {
+                Some(s) => &mut s.source,
+                None => return,
+            },
+        };
+        push_span(&mut source.text, span);
+        source.complete = part.complete;
+        if let Some(to) = part.read_to {
+            source.scanned = to.scanned;
+            source.check = to.check;
+            if part.subagent.is_none() {
+                entry.scanner = to.scanner;
+            }
+        }
+    }
+
+    fn update(&self, finished: bool) -> Update {
+        let text = match &self.writer {
+            Some(_) => TextCache::open(&text_path(&self.dir, self.cache.text_id)),
+            None => TextCache::default(),
+        };
+        Update { sessions: self.cache.sessions(), text, finished, error: self.error.clone() }
+    }
+
+    /// Write the index to disk, the text it points to first. Returns whether
+    /// what's on disk is current.
+    fn save(&mut self) -> bool {
+        let Some(writer) = &self.writer else {
+            return false;
+        };
+        if !self.changed {
+            return true;
+        }
+        self.cache.text_len = writer.end();
+        match writer.sync().and_then(|()| self.cache.write(&self.dir)) {
+            Ok(()) => {
+                self.changed = false;
+                true
+            }
+            Err(e) => {
+                // The next start reads this again. (And cuts the text file
+                // back to what was saved, so it can't be read from here.)
+                self.error = Some(e.to_string());
+                self.writer = None;
+                false
+            }
+        }
+    }
+
+    /// Everything is read: get rid of the text of deleted and rewritten
+    /// transcripts, save, and remove files no longer used.
+    fn tidy(&mut self) {
+        /// Stale text put up with, whatever the size of the rest.
+        const SPARE: u64 = 1 << 20;
+        let live: u64 =
+            self.cache.entries.iter().flat_map(Entry::sources).flat_map(|s| &s.text).map(|s| s.len).sum();
+        let end = self.writer.as_ref().map_or(0, TextWriter::end);
+        let compacted = end.saturating_sub(live) > SPARE.max(live / 2) && self.compact().is_ok();
+        if !compacted && !self.cache.dead.is_empty() {
+            // Saved first: once the text is wiped, nothing may point to it.
+            self.changed = true;
+            if !self.save() {
+                return;
+            }
+            let dead = std::mem::take(&mut self.cache.dead);
+            let wiped = self
+                .writer
+                .as_mut()
+                .is_some_and(|w| dead.iter().all(|&span| w.wipe(span).is_ok()));
+            if !wiped {
+                self.cache.dead = dead;
+            }
+            self.changed = true;
+        }
+        if self.save() {
+            self.remove_unused_files();
+        }
+    }
+
+    /// Copy the text in use to a new file, without the gaps.
+    fn compact(&mut self) -> std::io::Result<()> {
+        let old = TextCache::open(&text_path(&self.dir, self.cache.text_id));
+        let text_id = new_text_id();
+        let path = text_path(&self.dir, text_id);
+        let copy = || -> std::io::Result<(TextWriter, Vec<Vec<Span>>)> {
+            let mut writer = TextWriter::create(&path)?;
+            let mut moved = Vec::new();
+            for source in self.cache.entries.iter().flat_map(Entry::sources) {
+                let mut spans = Vec::new();
+                for &span in &source.text {
+                    push_span(&mut spans, writer.append(old.slice(span))?);
+                }
+                moved.push(spans);
+            }
+            Ok((writer, moved))
+        };
+        match copy() {
+            Ok((writer, moved)) => {
+                let sources = self.cache.entries.iter_mut().flat_map(Entry::sources_mut);
+                for (source, spans) in sources.zip(moved) {
+                    source.text = spans;
+                }
+                self.cache.text_id = text_id;
+                self.cache.dead.clear();
+                self.writer = Some(writer);
+                self.changed = true;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Text files the index doesn't use, the cache of versions before 1.7,
+    /// and temp files a killed instance left (over an hour old: a live one is
+    /// seconds old).
+    fn remove_unused_files(&self) {
+        const BEFORE_1_7: &[&str] = &["index.bin", "resume.bin", "text.bin"];
+        let in_use = text_path(&self.dir, self.cache.text_id);
+        let Ok(files) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            let unused = name.starts_with("search-") && name.ends_with(".bin") && path != in_use;
+            let old = || {
+                let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                age.is_some_and(|age| age > Duration::from_secs(3600))
+            };
+            if unused || BEFORE_1_7.contains(&name.as_ref()) || (name.ends_with(".tmp") && old()) {
+                // (Refused on Windows while another instance has it mapped;
+                // the next start tries again.)
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl Part {
+    fn nothing(job: &Job, complete: bool) -> Self {
+        Part {
+            entry: job.entry,
+            subagent: job.subagent,
+            text: String::new(),
+            read_to: None,
+            bytes: 0,
+            complete,
+        }
+    }
+}
+
+/// Batches from this size on are parsed by several threads.
+const SHARE_OUT: usize = 1 << 20;
+
+/// Read what's new in a job's file, `batch` bytes at a time, until its end
+/// or until `send` says no.
+fn read_job(job: &Job, batch: usize, pool: Option<&rayon::ThreadPool>, send: &mut dyn FnMut(Part) -> bool) {
+    let mut scanner = job.scanner.clone();
+    let mut scanned = job.from;
+    // Read, but not a whole line yet.
+    let mut buf: Vec<u8> = Vec::with_capacity(batch.min(job.bytes as usize) + 1);
+    let Ok(mut file) = File::open(&job.path) else {
+        send(Part::nothing(job, false));
+        return;
     };
-    (index, true)
-}
-
-pub fn load_cached_index() -> Option<SessionIndex> {
-    let path = index_cache_path();
-    let bytes = fs::read(&path).ok()?;
-    let index = deserialize_index(&bytes)?;
-    let text_len = fs::metadata(text_cache_path()).map(|m| m.len()).unwrap_or(0);
-    if text_len != index.text_cache_len {
-        return None;
+    // Still the file that was looked at? If it was rewritten since, the next
+    // start notices the same way and reads it from the beginning.
+    if scanned > 0 && tail_check(&mut file, scanned) != Some(job.check) {
+        send(Part::nothing(job, false));
+        return;
     }
-    Some(index)
-}
-
-pub fn save_index(index: &SessionIndex) {
-    let path = index_cache_path();
-    let bytes = serialize_index(index);
-    // Write-then-rename so a crash or a concurrent instance never leaves a
-    // half-written index behind.
-    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
-    let written = fs::File::create(&tmp).and_then(|mut f| {
-        use std::io::Write;
-        f.write_all(&bytes)?;
-        // On disk before the rename makes it the index, as text.bin is.
-        f.sync_all()
-    });
-    if written.is_err() || fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
+    loop {
+        let had = buf.len();
+        let read = file
+            .seek(SeekFrom::Start(scanned + had as u64))
+            .and_then(|_| (&file).take(batch as u64).read_to_end(&mut buf));
+        let Ok(read) = read else {
+            send(Part::nothing(job, false));
+            return;
+        };
+        let at_end = read < batch;
+        let mut whole = memchr::memrchr(b'\n', &buf[had..]).map_or(0, |i| had + i + 1);
+        // A last line without a newline is still being written, unless it's
+        // whole JSON already: then the file just doesn't end in one.
+        if at_end && whole < buf.len() && crate::parser::is_whole_entry(&buf[whole..]) {
+            whole = buf.len();
+        }
+        if whole == 0 && !at_end {
+            continue;
+        }
+        let lines: Vec<&[u8]> = buf[..whole].split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+        let own = job.subagent.is_none();
+        let parse = |lines: &[&[u8]]| -> (String, Vec<Digest>) {
+            let mut text = String::new();
+            let mut digests = Vec::new();
+            for line in lines {
+                if own {
+                    digests.extend(crate::parser::digest(line, &mut text));
+                } else {
+                    crate::parser::subagent_text(line, &mut text);
+                }
+            }
+            (text, digests)
+        };
+        let parsed = match pool {
+            Some(pool) if whole >= SHARE_OUT => {
+                let share = lines.len().div_ceil(pool.current_num_threads() * 4).max(1);
+                pool.install(|| lines.par_chunks(share).map(parse).collect())
+            }
+            _ => vec![parse(&lines)],
+        };
+        // In one piece: many small writes are slow on a busy disk.
+        let mut text = String::with_capacity(parsed.iter().map(|(t, _)| t.len()).sum());
+        for (t, digests) in parsed {
+            text.push_str(&t);
+            for digest in digests {
+                scanner.apply(digest);
+            }
+        }
+        scanned += whole as u64;
+        buf.drain(..whole);
+        let Some(check) = tail_check(&mut file, scanned) else {
+            // It was cut shorter meanwhile: the next start sees to it.
+            send(Part::nothing(job, false));
+            return;
+        };
+        let part = Part {
+            entry: job.entry,
+            subagent: job.subagent,
+            text,
+            read_to: Some(ReadTo { scanned, check, scanner: scanner.clone() }),
+            bytes: whole as u64,
+            complete: at_end,
+        };
+        if !send(part) || at_end {
+            return;
+        }
     }
 }
 
-/// Held while one sessy instance loads, builds and saves the index, so two
-/// starting at once never interleave writes to `index.bin`/`text.bin` (the
-/// pair is only checked by size, which can't tell an appended layout from
-/// a rewritten one). Released when dropped. Best effort: without a lock
-/// (no cache dir, not unix) instances simply don't wait for each other.
-pub struct CacheLock {
-    _file: Option<fs::File>,
+/// Brings the index up to date on a thread of its own.
+pub struct Indexer {
+    updates: mpsc::Receiver<Update>,
+    pub progress: Arc<Progress>,
+    stop: Arc<AtomicBool>,
+    running: bool,
 }
 
-pub fn lock_cache() -> CacheLock {
-    let path = index_cache_path().with_file_name("index.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .ok();
-    #[cfg(unix)]
+impl Indexer {
+    pub fn start(index: Index, rebuild: bool) -> Self {
+        let (tx, updates) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_progress, thread_stop) = (progress.clone(), stop.clone());
+        // (Without a thread the channel closes, and the cached list stays.)
+        let _ = std::thread::Builder::new().name("index".to_string()).spawn(move || {
+            index.refresh(rebuild, &thread_progress, &thread_stop, &mut |update| {
+                let _ = tx.send(update);
+            });
+        });
+        Self { updates, progress, stop, running: true }
+    }
+
+    /// Whether more is to come.
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// The newest update that has come in since the last look.
+    pub fn poll(&mut self) -> Option<Update> {
+        self.wait(Duration::ZERO)
+    }
+
+    /// Wait until it's done, but no longer than `limit`; the newest update
+    /// by then.
+    pub fn wait(&mut self, limit: Duration) -> Option<Update> {
+        let deadline = Instant::now() + limit;
+        let mut newest = None;
+        while self.running {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.updates.recv_timeout(left) {
+                Ok(update) => {
+                    self.running = !update.finished;
+                    newest = Some(update);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.running = false,
+            }
+        }
+        newest
+    }
+
+    /// sessy is closing: have it save what it has read, waiting for that up
+    /// to `limit`.
+    pub fn stop(self, limit: Duration) {
+        self.stop.store(true, Ordering::Relaxed);
+        if self.progress.waiting.load(Ordering::Relaxed) {
+            return;
+        }
+        let deadline = Instant::now() + limit;
+        // The thread drops its end of the channel when it's done.
+        while let Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) =
+            self.updates.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+}
+
+/// Held while one sessy instance brings the cache up to date, so two never
+/// write to it at once. Released when dropped. Best effort: when there can't
+/// be a lock (no cache dir) instances simply don't wait for each other.
+struct CacheLock {
+    _file: Option<File>,
+}
+
+#[cfg(unix)]
+fn lock_cache(dir: &Path, progress: &Progress) -> CacheLock {
+    use std::os::unix::io::AsRawFd;
+    let file = lock_file().open(dir.join("index.lock")).ok();
     if let Some(f) = &file {
-        use std::os::unix::io::AsRawFd;
-        // Waits for another instance to finish its build (usually ms). One
-        // that's suspended (Ctrl+Z) or stuck would hold it indefinitely:
-        // say what's being waited for.
+        // SAFETY: flock on a descriptor that's open for as long as the lock.
         unsafe {
             if libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
-                eprintln!("sessy: waiting for another sessy to finish indexing…");
+                progress.waiting.store(true, Ordering::Relaxed);
                 libc::flock(f.as_raw_fd(), libc::LOCK_EX);
+                progress.waiting.store(false, Ordering::Relaxed);
             }
         }
     }
     CacheLock { _file: file }
 }
 
-/// Remove temp files that a killed or crashed instance left in the cache
-/// dir (`*.tmp`, more than an hour old: a live one is seconds old).
-pub fn sweep_stale_temp_files() {
-    let Some(dir) = index_cache_path().parent().map(Path::to_path_buf) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    let hour = std::time::Duration::from_secs(3600);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
-            continue;
+/// Windows lets one instance at a time have the file open.
+#[cfg(windows)]
+fn lock_cache(dir: &Path, progress: &Progress) -> CacheLock {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let file = loop {
+        match lock_file().share_mode(0).open(dir.join("index.lock")) {
+            Ok(file) => break Some(file),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                progress.waiting.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
         }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > hour);
-        if old {
-            let _ = fs::remove_file(path);
-        }
-    }
+    };
+    progress.waiting.store(false, Ordering::Relaxed);
+    CacheLock { _file: file }
+}
+
+fn lock_file() -> fs::OpenOptions {
+    let mut options = crate::cache_dir::private_file();
+    options.create(true).truncate(false).write(true);
+    options
 }
 
 pub fn parse_recent_filter(s: &str) -> Option<u64> {
@@ -800,118 +1022,457 @@ pub fn parse_recent_filter(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::io::Write;
 
-    fn fixture_path(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(name)
+    /// A projects folder with one project, and a cache folder.
+    struct Place {
+        _dir: tempfile::TempDir,
+        index: Index,
+        project: PathBuf,
+    }
+
+    impl Place {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let index = Index {
+                projects: dir.path().join("projects"),
+                cache: dir.path().join("cache"),
+                batch: 8 << 20,
+                save_every: Duration::from_secs(3),
+            };
+            let project = index.projects.join("-work-app");
+            fs::create_dir_all(&project).unwrap();
+            fs::create_dir_all(&index.cache).unwrap();
+            Self { _dir: dir, index, project }
+        }
+
+        fn refresh(&self) -> Update {
+            let mut last = None;
+            self.index.refresh(false, &Progress::default(), &AtomicBool::new(false), &mut |u| last = Some(u));
+            let last = last.unwrap();
+            assert!(last.finished && last.error.is_none());
+            last
+        }
+
+        fn transcript(&self, id: &str) -> PathBuf {
+            self.project.join(format!("{}.jsonl", id))
+        }
+
+        fn write(&self, id: &str, body: &str) {
+            fs::write(self.transcript(id), body).unwrap();
+        }
+
+        fn subagent(&self, session: &str, name: &str) -> PathBuf {
+            let dir = self.project.join(session).join("subagents");
+            fs::create_dir_all(&dir).unwrap();
+            dir.join(name)
+        }
+
+        /// The cache folder's files whose names start with `prefix`.
+        fn cached(&self, prefix: &str) -> Vec<PathBuf> {
+            let files = fs::read_dir(&self.index.cache).unwrap().flatten().map(|f| f.path());
+            files.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix)).collect()
+        }
+
+        fn text_len(&self) -> u64 {
+            fs::metadata(&self.cached("search-")[0]).unwrap().len()
+        }
+    }
+
+    fn turn(text: &str) -> String {
+        serde_json::json!({"type": "user", "timestamp": "2026-11-10T11:00:00Z", "cwd": "/work/app",
+                           "message": {"content": text}})
+        .to_string()
+            + "\n"
+    }
+
+    fn reply(text: &str) -> String {
+        serde_json::json!({"type": "assistant", "isSidechain": true,
+                           "message": {"content": [{"type": "text", "text": text}]}})
+        .to_string()
+            + "\n"
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut f = fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(10);
+        f.set_modified(later).unwrap();
+    }
+
+    fn session<'a>(u: &'a Update, id: &str) -> &'a SessionMeta {
+        u.sessions.iter().find(|s| s.id == id).unwrap()
+    }
+
+    fn text(u: &Update, spans: &[Span]) -> String {
+        String::from_utf8(u.text.slices(spans).concat()).unwrap()
+    }
+
+    fn own_text(u: &Update, id: &str) -> String {
+        text(u, &session(u, id).text)
+    }
+
+    fn fixture(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        fs::read_to_string(path).unwrap()
     }
 
     #[test]
-    fn test_scan_session_file_simple() {
-        let result = scan_session_file(&fixture_path("simple_session.jsonl"));
-        let (meta, text) = result.expect("should produce SessionMeta + text");
-        assert_eq!(meta.title, "build a cool thing");
-        assert_eq!(meta.last_message, "looks good, ship it");
-        assert_eq!(meta.branch, "main");
-        assert!(meta.duration_secs > 0);
-        assert_eq!(meta.title_lc, "build a cool thing");
-        assert_eq!(meta.branch_lc, "main");
-        assert!(!text.is_empty());
-        assert!(text.iter().all(|b| !(*b as char).is_uppercase()));
+    fn sessions_are_listed_with_what_their_transcripts_say() {
+        let place = Place::new();
+        place.write("simple", &fixture("simple_session.jsonl"));
+        place.write("modern", &fixture("modern_session.jsonl"));
+        place.write("empty", &fixture("empty_session.jsonl"));
+        place.write("agent-a5c3", &turn("an old subagent"));
+        fs::write(place.project.join("notes.txt"), "").unwrap();
+        let u = place.refresh();
+        assert_eq!(u.sessions.len(), 2, "not the empty one, nor what isn't a session");
+        let s = session(&u, "simple");
+        assert_eq!(s.title, "build a cool thing");
+        assert_eq!(s.title_lc, "build a cool thing");
+        assert_eq!(s.last_message, "looks good, ship it");
+        assert_eq!(s.branch_lc, "main");
+        assert!(s.duration_secs > 0);
+        assert!(own_text(&u, "simple").contains("build a cool thing"));
+        let s = session(&u, "modern");
+        // No /rename and no slug: the AI title becomes the headline.
+        assert_eq!(s.name, "Add JWT login endpoint");
+        assert_eq!(s.message_count, 2);
+        assert_eq!(s.permission_mode, "plan");
+        assert_eq!(s.cc_version, "2.1.0");
+        assert!(s.changed_files_lc.contains("src/auth.rs"));
+        assert!(s.skills.contains(&"brainstorming".to_string()));
     }
 
     #[test]
-    fn test_scan_session_file_empty_returns_none() {
-        let result = scan_session_file(&fixture_path("empty_session.jsonl"));
-        assert!(result.is_none(), "empty session should be filtered out");
+    fn the_next_start_lists_the_same_from_the_cache_and_writes_nothing() {
+        let place = Place::new();
+        place.write("a", &turn("alpha words"));
+        place.write("b", &turn("bravo words"));
+        append(&place.subagent("a", "agent-x.jsonl"), &reply("Looked at charlie"));
+        let first = place.refresh();
+        let cached = place.index.cached().unwrap();
+        assert_eq!(own_text(&cached, "a"), "alpha words\n");
+        assert_eq!(text(&cached, &session(&cached, "a").subagents[0].text), "looked at charlie\n");
+        assert_eq!(cached.sessions.len(), first.sessions.len());
+
+        let index_file = place.index.cache.join(INDEX_FILE);
+        let written = fs::metadata(&index_file).unwrap().modified().unwrap();
+        let len = place.text_len();
+        let again = place.refresh();
+        assert_eq!(own_text(&again, "b"), "bravo words\n");
+        assert_eq!(fs::metadata(&index_file).unwrap().modified().unwrap(), written);
+        assert_eq!(place.text_len(), len);
     }
 
     #[test]
-    fn test_scan_session_file_uses_ai_title() {
-        let (meta, _text) = scan_session_file(&fixture_path("modern_session.jsonl"))
-            .expect("should produce SessionMeta + text");
-        // No /rename and no slug → aiTitle becomes the headline name.
-        assert_eq!(meta.name, "Add JWT login endpoint");
-        assert_eq!(meta.message_count, 2);
-        assert_eq!(meta.permission_mode, "plan");
-        assert_eq!(meta.cc_version, "2.1.0");
-        assert!(
-            meta.changed_files_lc.contains("src/auth.rs"),
-            "changed_files_lc: {:?}",
-            meta.changed_files_lc
-        );
-        assert!(meta.skills.contains(&"brainstorming".to_string()));
+    fn only_what_is_new_is_read_and_written() {
+        let place = Place::new();
+        // Longer than the 4 KB the check for a rewritten file covers.
+        let filler: String = (0..40).map(|i| turn(&format!("filler {} {}", i, "x".repeat(100)))).collect();
+        place.write("a", &(turn("first ask") + &filler));
+        let one = place.subagent("a", "agent-1.jsonl");
+        let two = place.subagent("a", "agent-2.jsonl");
+        fs::write(&one, reply("subagent one") + &reply(&"y".repeat(5000))).unwrap();
+        fs::write(&two, reply("subagent two")).unwrap();
+        place.refresh();
+        let len = place.text_len();
+
+        // The first prompt edited in place (same length): a whole read would
+        // see it, carrying on doesn't. That's how this tells the two apart.
+        let body = fs::read_to_string(place.transcript("a")).unwrap().replacen("first ask", "FIRST ASK", 1);
+        place.write("a", &body);
+        append(&place.transcript("a"), &turn("second ask"));
+        append(&one, &reply("one more"));
+        let u = place.refresh();
+        let s = session(&u, "a");
+        assert_eq!(s.title, "first ask", "carried on, not read again");
+        assert_eq!(s.last_message, "second ask");
+        assert_eq!(s.message_count, 42);
+        let t = own_text(&u, "a");
+        assert!(t.starts_with("first ask\n") && t.ends_with("second ask\n"), "old text, then the new");
+        assert!(text(&u, &s.subagents[0].text).ends_with("yyy\none more\n"));
+        assert_eq!(text(&u, &s.subagents[1].text), "subagent two\n");
+        let new = "second ask\n".len() + "one more\n".len();
+        assert_eq!(place.text_len(), len + new as u64, "only the new lines' text is added");
     }
 
     #[test]
-    fn test_index_serialization_roundtrip() {
-        let sessions = vec![SessionMeta {
-            id: "abc-123".to_string(),
-            project: "test".to_string(),
-            branch: "main".to_string(),
-            name: String::new(),
-            title: "hello world".to_string(),
-            last_message: "goodbye".to_string(),
-            duration_secs: 300,
-            timestamp: 1710300000,
-            file_size: 1024,
-            file_mtime: 1710300000,
-            file_path: PathBuf::from("/tmp/test.jsonl"),
-            cwd: "/Users/me/code/test".to_string(),
-            message_count: 0,
-            tickets: vec![],
-            text_offset: 0,
-            text_len: 0,
-            name_lc: String::new(),
-            title_lc: "hello world".to_string(),
-            project_lc: "test".to_string(),
-            branch_lc: "main".to_string(),
-            permission_mode: String::new(),
-            cc_version: String::new(),
-            skills: vec![],
-            changed_files: vec![],
-            changed_files_lc: String::new(),
-            prs: vec![],
-            recap: String::new(),
-        }];
-        let index = SessionIndex {
-            version: INDEX_VERSION,
-            sessions,
-            text_cache_len: 0,
-        };
-        let bytes = serialize_index(&index);
-        let restored = deserialize_index(&bytes);
-        assert!(restored.is_some());
-        let restored = restored.unwrap();
-        assert_eq!(restored.sessions.len(), 1);
-        assert_eq!(restored.sessions[0].title, "hello world");
-        assert_eq!(restored.sessions[0].last_message, "goodbye");
+    fn a_rewritten_transcript_is_read_again_and_its_old_text_wiped() {
+        let place = Place::new();
+        place.write("a", &(turn("the old secret") + &turn("and more")));
+        place.write("b", &turn("bravo"));
+        place.refresh();
+        place.write("a", &(turn("a new start") + &turn("and more, longer than it was")));
+        let u = place.refresh();
+        assert_eq!(own_text(&u, "a"), "a new start\nand more, longer than it was\n");
+        assert_eq!(session(&u, "a").message_count, 2);
+        assert_eq!(own_text(&u, "b"), "bravo\n");
+        let bytes = fs::read(&place.cached("search-")[0]).unwrap();
+        assert!(memchr::memmem::find(&bytes, b"secret").is_none());
     }
 
     #[test]
-    fn test_index_deserialization_wrong_version_returns_none() {
-        let index = SessionIndex {
-            version: 999,
-            sessions: vec![],
-            text_cache_len: 0,
-        };
-        let bytes = serialize_index(&index);
-        let restored = deserialize_index(&bytes);
-        assert!(restored.is_none());
+    fn the_text_of_a_deleted_session_is_wiped() {
+        let place = Place::new();
+        place.write("a", &turn("the secret"));
+        append(&place.subagent("a", "agent-x.jsonl"), &reply("another secret"));
+        place.write("b", &turn("bravo"));
+        place.refresh();
+        fs::remove_file(place.transcript("a")).unwrap();
+        fs::remove_dir_all(place.project.join("a")).unwrap();
+        let u = place.refresh();
+        assert_eq!(u.sessions.len(), 1);
+        assert_eq!(own_text(&u, "b"), "bravo\n");
+        for file in place.cached("") {
+            let bytes = fs::read(&file).unwrap();
+            assert!(memchr::memmem::find(&bytes, b"secret").is_none(), "{:?}", file);
+        }
+        assert!(Cache::read(&place.index.cache).unwrap().dead.is_empty());
     }
 
     #[test]
-    fn test_encode_project_path_plain() {
-        assert_eq!(
-            encode_project_path("/Users/me/code/foo"),
-            "-Users-me-code-foo"
-        );
+    fn mostly_stale_text_is_dropped_from_the_file() {
+        let place = Place::new();
+        place.write("a", &turn(&"long text ".repeat(300_000)));
+        place.write("b", &(turn("bravo") + &turn("charlie")));
+        place.refresh();
+        let before = place.cached("search-");
+        place.write("a", &turn("tiny"));
+        let u = place.refresh();
+        assert_eq!(own_text(&u, "a"), "tiny\n");
+        assert_eq!(own_text(&u, "b"), "bravo\ncharlie\n");
+        assert_eq!(place.text_len(), "tiny\nbravo\ncharlie\n".len() as u64);
+        let after = place.cached("search-");
+        assert_eq!(after.len(), 1, "the old file is gone");
+        assert_ne!(before, after);
+        assert_eq!(own_text(&place.index.cached().unwrap(), "b"), "bravo\ncharlie\n");
     }
 
     #[test]
-    fn test_encode_project_path_dots_underscores_unicode() {
+    fn a_file_rewritten_while_it_waits_to_be_read_is_not_mixed_up() {
+        let place = Place::new();
+        place.write("a", &(turn("old start") + &turn("old end")));
+        place.refresh();
+        append(&place.transcript("a"), &turn("more"));
+        let mut run = Run::start(&place.index, false);
+        let jobs = run.plan(place.index.files().unwrap());
+        assert!(jobs[0].from > 0, "to be read on");
+        let new: String = (0..20).map(|i| turn(&format!("new {}", i))).collect();
+        place.write("a", &new);
+        run.read(&jobs, &Progress::default(), &AtomicBool::new(false), &mut |_| {});
+        assert!(run.save());
+        drop(run);
+        let u = place.refresh();
+        let all: String = (0..20).map(|i| format!("new {}\n", i)).collect();
+        assert_eq!(own_text(&u, "a"), all);
+        assert_eq!(session(&u, "a").message_count, 20);
+    }
+
+    #[test]
+    fn an_unfinished_last_line_is_counted_once_it_is_whole() {
+        let place = Place::new();
+        let whole = turn("half written");
+        let (head, tail) = whole.split_at(whole.len() - 10);
+        place.write("a", &(turn("first") + head));
+        assert_eq!(session(&place.refresh(), "a").message_count, 1);
+        append(&place.transcript("a"), tail);
+        let u = place.refresh();
+        assert_eq!(session(&u, "a").message_count, 2);
+        assert_eq!(own_text(&u, "a"), "first\nhalf written\n");
+
+        // A file that just doesn't end in a newline is read to its end.
+        place.write("b", turn("no newline").trim_end());
+        assert_eq!(own_text(&place.refresh(), "b"), "no newline\n");
+        append(&place.transcript("b"), &("\n".to_string() + &turn("next")));
+        assert_eq!(own_text(&place.refresh(), "b"), "no newline\nnext\n");
+    }
+
+    #[test]
+    fn a_file_read_in_small_batches_says_the_same() {
+        let mut place = Place::new();
+        for name in ["complex_session", "current_format_session", "session_with_tickets"] {
+            place.write(name, &fixture(&format!("{}.jsonl", name)));
+        }
+        let whole = place.refresh();
+        for file in place.cached("") {
+            fs::remove_file(file).unwrap();
+        }
+        place.index.batch = 50;
+        let pieces = place.refresh();
+        for s in &whole.sessions {
+            let other = session(&pieces, &s.id);
+            assert_eq!(own_text(&whole, &s.id), own_text(&pieces, &s.id));
+            assert_eq!(
+                (&s.title, &s.last_message, s.message_count, &s.tickets, s.timestamp),
+                (&other.title, &other.last_message, other.message_count, &other.tickets, other.timestamp)
+            );
+        }
+    }
+
+    #[test]
+    fn big_batches_shared_out_over_threads_keep_their_order() {
+        let place = Place::new();
+        let turns: Vec<String> = (0..3000).map(|i| format!("turn {} {}", i, "z".repeat(500))).collect();
+        place.write("a", &turns.iter().map(|t| turn(t)).collect::<String>());
+        let u = place.refresh();
+        assert_eq!(own_text(&u, "a"), turns.join("\n") + "\n");
+        assert_eq!(session(&u, "a").title, one_line_start(&turns[0]));
+        assert_eq!(session(&u, "a").message_count, 3000);
+    }
+
+    fn one_line_start(text: &str) -> String {
+        crate::parser::one_line(text, 200)
+    }
+
+    #[test]
+    fn stopping_early_saves_what_was_read_and_the_next_start_goes_on() {
+        let mut place = Place::new();
+        place.index.batch = 200;
+        let body: String = (0..500).map(|i| turn(&format!("turn {}", i))).collect();
+        place.write("a", &body);
+        let stop = AtomicBool::new(false);
+        let progress = Progress::default();
+        let read = std::thread::scope(|scope| {
+            let done = scope.spawn(|| {
+                place.index.refresh(false, &progress, &stop, &mut |_| {});
+            });
+            while progress.done.load(Ordering::Relaxed) == 0 && !done.is_finished() {
+                std::hint::spin_loop();
+            }
+            stop.store(true, Ordering::Relaxed);
+            done.join().unwrap();
+            progress.done.load(Ordering::Relaxed)
+        });
+        assert!(read > 0);
+        let cache = Cache::read(&place.index.cache).unwrap();
+        assert_eq!(cache.entries[0].own.scanned, read, "kept");
+        let u = place.refresh();
+        assert_eq!(session(&u, "a").message_count, 500);
+        let all: String = (0..500).map(|i| format!("turn {}\n", i)).collect();
+        assert_eq!(own_text(&u, "a"), all);
+    }
+
+    #[test]
+    fn what_is_read_after_a_save_is_saved_too() {
+        let mut place = Place::new();
+        place.index.batch = 100;
+        place.index.save_every = Duration::ZERO;
+        place.write("a", &(turn("one") + &turn("two") + &turn("three")));
+        place.write("b", &turn("bravo"));
+        place.refresh();
+        let cached = place.index.cached().unwrap();
+        assert_eq!(own_text(&cached, "a"), "one\ntwo\nthree\n");
+        assert_eq!(cached.sessions.len(), 2);
+        let progress = Progress::default();
+        place.index.refresh(false, &progress, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(progress.total.load(Ordering::Relaxed), 0, "nothing left to read");
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_cache_is_rebuilt() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        place.refresh();
+        let file = place.index.cache.join(INDEX_FILE);
+        let good = fs::read(&file).unwrap();
+        let mut other_version = good.clone();
+        other_version[8] ^= 0xff;
+        // A length that isn't there: must not be allocated.
+        let mut huge = good[..12].to_vec();
+        huge.extend_from_slice(&[1, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
+        for bad in [&good[..good.len() / 2], b"", b"junk", &other_version, &huge] {
+            fs::write(&file, bad).unwrap();
+            assert!(place.index.cached().is_none());
+            assert_eq!(own_text(&place.refresh(), "a"), "alpha\n");
+            assert_eq!(place.cached("search-").len(), 1);
+        }
+        // The text it points to is gone.
+        fs::remove_file(&place.cached("search-")[0]).unwrap();
+        assert!(place.index.cached().is_none());
+        assert_eq!(own_text(&place.refresh(), "a"), "alpha\n");
+    }
+
+    #[test]
+    fn a_missing_projects_folder_leaves_the_cache_alone() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        place.refresh();
+        let away = place.index.projects.with_extension("away");
+        fs::rename(&place.index.projects, &away).unwrap();
+        assert!(place.refresh().sessions.is_empty());
+        fs::rename(&away, &place.index.projects).unwrap();
+        assert_eq!(own_text(&place.index.cached().unwrap(), "a"), "alpha\n");
+    }
+
+    #[test]
+    fn files_of_older_versions_go_once_the_new_index_is_saved() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        for old in ["index.bin", "resume.bin", "text.bin", "bookmarks.json"] {
+            fs::write(place.index.cache.join(old), "[]").unwrap();
+        }
+        assert!(place.index.is_from_an_older_version());
+        place.refresh();
+        assert!(!place.index.is_from_an_older_version());
+        assert!(place.cached("text").is_empty() && place.cached("resume").is_empty());
+        assert_eq!(place.cached("bookmarks").len(), 1, "pins stay");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_transcripts_say_is_readable_by_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        place.refresh();
+        for file in place.cached("s") {
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "{:?}", file);
+        }
+    }
+
+    #[test]
+    fn listed_date_is_the_last_activity_not_the_mtime() {
+        let place = Place::new();
+        // Bookkeeping appended weeks later, with no timestamp.
+        place.write("a", &(turn("hello") + "{\"type\":\"last-prompt\",\"lastPrompt\":\"thanks\"}\n"));
+        let last = crate::dates::parse_timestamp("2026-11-10T11:00:00Z").unwrap();
+        assert_eq!(session(&place.refresh(), "a").timestamp, last);
+    }
+
+    #[test]
+    fn a_description_written_later_is_noticed() {
+        let place = Place::new();
+        place.write("a", &turn("audit the index"));
+        let sub = place.subagent("a", "agent-x.jsonl");
+        fs::write(&sub, reply("Found a flock race")).unwrap();
+        assert_eq!(session(&place.refresh(), "a").subagents[0].description, "");
+        fs::write(sub.with_extension("meta.json"), r#"{"description":"Check the Locks"}"#).unwrap();
+        let u = place.refresh();
+        let s = &session(&u, "a").subagents[0];
+        assert_eq!((s.description.as_str(), s.description_lc.as_str()), ("Check the Locks", "check the locks"));
+        assert_eq!(text(&u, &s.text), "found a flock race\n");
+        assert_eq!(session(&u, "a").message_count, 1, "a subagent's turns aren't the person's");
+        assert_eq!(session(&place.index.cached().unwrap(), "a").subagents[0].description, "Check the Locks");
+    }
+
+    #[test]
+    fn a_second_instance_waits_for_the_first() {
+        let place = Place::new();
+        place.write("a", &turn("alpha"));
+        let lock = lock_cache(&place.index.cache, &Progress::default());
+        let mut second = Indexer::start(place.index.clone(), false);
+        assert!(second.wait(Duration::from_millis(100)).is_none());
+        assert!(second.progress.waiting.load(Ordering::Relaxed));
+        drop(lock);
+        let u = second.wait(Duration::from_secs(20)).unwrap();
+        assert!(!second.running());
+        assert_eq!(own_text(&u, "a"), "alpha\n");
+    }
+
+    #[test]
+    fn encoded_project_paths() {
+        assert_eq!(encode_project_path("/Users/me/code/foo"), "-Users-me-code-foo");
         // Claude Code replaces every non-alphanumeric char, not just `/`.
         assert_eq!(
             encode_project_path("/Users/me/code/acme/web/.worktrees/abc-6370"),
@@ -922,299 +1483,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_recent_filter() {
+    fn recent_windows() {
         assert_eq!(parse_recent_filter("7d"), Some(7 * 86400));
         assert_eq!(parse_recent_filter("1h"), Some(3600));
         assert_eq!(parse_recent_filter("2w"), Some(14 * 86400));
         assert_eq!(parse_recent_filter("1m"), Some(30 * 86400));
-        assert_eq!(parse_recent_filter("garbage"), None);
-        assert_eq!(parse_recent_filter("d"), None);
-        assert_eq!(parse_recent_filter("99999999999999999999d"), None);
-        assert_eq!(parse_recent_filter("999999999999999w"), None);
-    }
-
-    #[test]
-    fn a_damaged_index_is_rebuilt_not_fatal() {
-        let index = SessionIndex {
-            version: INDEX_VERSION,
-            sessions: vec![],
-            text_cache_len: 7,
-        };
-        let mut bytes = serialize_index(&index);
-        assert!(deserialize_index(&bytes).is_some());
-        // The sessions vec's length, as a huge number.
-        bytes[4..12].copy_from_slice(&(1u64 << 62).to_le_bytes());
-        assert!(deserialize_index(&bytes).is_none());
-    }
-
-    #[test]
-    fn a_missing_projects_folder_leaves_the_cache_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let (index, changed) =
-            build_index_at(&dir.path().join("nope"), &dir.path().join("text.bin"), None, false, None);
-        assert!(index.sessions.is_empty());
-        assert!(!changed, "nothing to save over the cache");
-    }
-
-    #[test]
-    fn listed_date_is_the_last_activity_not_the_mtime() {
-        let dir = tempfile::tempdir().unwrap();
-        write_session(dir.path(), "a", "hello");
-        // Bookkeeping appended weeks later, with no timestamp.
-        let path = dir.path().join("a.jsonl");
-        let mut body = fs::read_to_string(&path).unwrap();
-        body.push_str("{\"type\":\"last-prompt\",\"lastPrompt\":\"thanks\"}\n");
-        fs::write(&path, body).unwrap();
-        let (meta, _) = scan_session_file(&path).unwrap();
-        let last = chrono::DateTime::parse_from_rfc3339("2026-11-10T10:05:00Z").unwrap();
-        assert_eq!(meta.timestamp, last.timestamp());
-        assert_ne!(meta.file_mtime, 0, "the change fingerprint is kept");
-    }
-
-    fn write_session(dir: &Path, id: &str, words: &str) {
-        let line = |ts: &str, text: &str| {
-            serde_json::json!({
-                "type": "user",
-                "timestamp": ts,
-                "cwd": "/work/app",
-                "message": {"content": text},
-            })
-            .to_string()
-        };
-        let body = format!(
-            "{}\n{}\n",
-            line("2026-11-10T10:00:00Z", words),
-            line("2026-11-10T10:05:00Z", "thanks")
-        );
-        fs::write(dir.join(format!("{}.jsonl", id)), body).unwrap();
-    }
-
-    fn text_of<'a>(cache: &'a TextCache, idx: &SessionIndex, id: &str) -> &'a str {
-        let s = idx.sessions.iter().find(|s| s.id == id).unwrap();
-        std::str::from_utf8(cache.slice(s.text_offset, s.text_len)).unwrap()
-    }
-
-    /// Bump a file's mtime so the index sees it as changed.
-    fn touch_later(path: &Path) {
-        let file = fs::OpenOptions::new().append(true).open(path).unwrap();
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
-        file.set_modified(later).unwrap();
-    }
-
-    #[test]
-    fn test_incremental_build_appends_and_skips_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let proj = projects.join("-work-app");
-        fs::create_dir_all(&proj).unwrap();
-        let text = dir.path().join("text.bin");
-        write_session(&proj, "a", "alpha words");
-        write_session(&proj, "b", "bravo words");
-
-        let (first, changed) = build_index_at(&projects, &text, None, false, None);
-        assert!(changed);
-        assert_eq!(first.sessions.len(), 2);
-        let len_after_first = fs::metadata(&text).unwrap().len();
-        assert_eq!(first.text_cache_len, len_after_first);
-
-        // Nothing changed: no writes, same offsets.
-        let a_offset = first.sessions.iter().find(|s| s.id == "a").unwrap().text_offset;
-        let (second, changed) = build_index_at(&projects, &text, Some(first), false, None);
-        assert!(!changed, "an unchanged index needn't be saved");
-        assert_eq!(fs::metadata(&text).unwrap().len(), len_after_first);
-        let a = second.sessions.iter().find(|s| s.id == "a").unwrap();
-        assert_eq!(a.text_offset, a_offset);
-
-        // One session changes: its new text is appended, the other stays put.
-        write_session(&proj, "b", "bravo charlie words");
-        touch_later(&proj.join("b.jsonl"));
-        let (third, changed) = build_index_at(&projects, &text, Some(second), false, None);
-        assert!(changed);
-        assert!(fs::metadata(&text).unwrap().len() > len_after_first, "appended");
-        assert_eq!(third.text_cache_len, fs::metadata(&text).unwrap().len());
-        let a = third.sessions.iter().find(|s| s.id == "a").unwrap();
-        assert_eq!(a.text_offset, a_offset, "unchanged sessions keep their bytes");
-        let cache = TextCache::open(&text);
-        assert!(text_of(&cache, &third, "a").contains("alpha words"));
-        assert!(text_of(&cache, &third, "b").contains("bravo charlie words"));
-
-        // A deleted session drops out (and needs a save).
-        fs::remove_file(proj.join("a.jsonl")).unwrap();
-        let (fourth, changed) = build_index_at(&projects, &text, Some(third), false, None);
-        assert!(changed);
-        assert_eq!(fourth.sessions.len(), 1);
-    }
-
-    #[test]
-    fn test_mostly_dead_text_is_compacted() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let proj = projects.join("-work-app");
-        fs::create_dir_all(&proj).unwrap();
-        let text = dir.path().join("text.bin");
-        write_session(&proj, "a", &"long text ".repeat(200));
-        write_session(&proj, "b", "short");
-        let (idx, _) = build_index_at(&projects, &text, None, false, None);
-        // "a" shrinks to almost nothing: its old 2 KB would be mostly dead.
-        write_session(&proj, "a", "tiny");
-        touch_later(&proj.join("a.jsonl"));
-        let (idx, _) = build_index_at(&projects, &text, Some(idx), false, None);
-        let live: u64 = idx.sessions.iter().map(|s| s.text_len as u64).sum();
-        assert_eq!(fs::metadata(&text).unwrap().len(), live, "rewritten without the dead text");
-        let cache = TextCache::open(&text);
-        assert!(text_of(&cache, &idx, "a").contains("tiny"));
-        assert!(text_of(&cache, &idx, "b").contains("short"));
-    }
-
-    #[test]
-    fn test_cache_for_another_text_file_is_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let proj = projects.join("-work-app");
-        fs::create_dir_all(&proj).unwrap();
-        let text = dir.path().join("text.bin");
-        write_session(&proj, "a", "alpha");
-        let (mut idx, _) = build_index_at(&projects, &text, None, false, None);
-        idx.text_cache_len += 1; // as if text.bin was replaced since
-        let (idx, changed) = build_index_at(&projects, &text, Some(idx), false, None);
-        assert!(changed, "rescanned instead of trusting stale offsets");
-        let cache = TextCache::open(&text);
-        assert!(text_of(&cache, &idx, "a").contains("alpha"));
-    }
-
-    fn user_line(text: &str) -> String {
-        serde_json::json!({"type": "user", "timestamp": "2026-11-10T11:00:00Z", "cwd": "/work/app",
-                           "message": {"content": text}})
-        .to_string()
-            + "\n"
-    }
-
-    fn append(path: &Path, text: &str) {
-        use std::io::Write;
-        fs::OpenOptions::new().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
-        touch_later(path);
-    }
-
-    fn session<'a>(idx: &'a SessionIndex, id: &str) -> &'a SessionMeta {
-        idx.sessions.iter().find(|s| s.id == id).unwrap()
-    }
-
-    #[test]
-    fn test_a_grown_session_carries_on_from_where_its_scan_stopped() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let proj = projects.join("-work-app");
-        fs::create_dir_all(&proj).unwrap();
-        let text = dir.path().join("text.bin");
-        let path = proj.join("a.jsonl");
-        // Longer than the 4 KB the rewrite check covers.
-        let padding: String = (0..40).map(|i| user_line(&format!("filler {} {}", i, "x".repeat(100)))).collect();
-        fs::write(&path, user_line("first ask") + &padding).unwrap();
-        let (idx, _) = build_index_at(&projects, &text, None, false, None);
-        assert!(resume_path(&text).exists());
-
-        // The first prompt edited in place (same length): a whole read would
-        // see it, carrying on doesn't read it again. That's how this test
-        // tells the two apart.
-        let body = fs::read_to_string(&path).unwrap().replacen("first ask", "FIRST ASK", 1);
-        fs::write(&path, body).unwrap();
-        append(&path, &user_line("second ask"));
-        let (idx, changed) = build_index_at(&projects, &text, Some(idx), false, None);
-        assert!(changed);
-        let a = session(&idx, "a");
-        assert_eq!(a.title, "first ask", "carried on, not read again");
-        assert_eq!(a.last_message, "second ask");
-        assert_eq!(a.message_count, 42);
-        let cache = TextCache::open(&text);
-        let t = text_of(&cache, &idx, "a");
-        assert!(t.starts_with("first ask\n") && t.ends_with("second ask\n"), "old text, then the new");
-
-        // No resume.bin (an older sessy rewrote the cache): read whole.
-        fs::remove_file(resume_path(&text)).unwrap();
-        append(&path, &user_line("third ask"));
-        let (idx, _) = build_index_at(&projects, &text, Some(idx), false, None);
-        assert_eq!(session(&idx, "a").title, "FIRST ASK");
-        assert_eq!(session(&idx, "a").message_count, 43);
-
-        // Rewritten rather than grown (the end changed): read whole.
-        let body = fs::read_to_string(&path).unwrap().replace("third ask", "third ASK");
-        fs::write(&path, body + &user_line("fourth ask")).unwrap();
-        touch_later(&path);
-        let (idx, _) = build_index_at(&projects, &text, Some(idx), false, None);
-        let cache = TextCache::open(&text);
-        assert!(text_of(&cache, &idx, "a").contains("third ask\nfourth ask"));
-        assert_eq!(session(&idx, "a").message_count, 44);
-    }
-
-    #[test]
-    fn test_an_unfinished_last_line_is_counted_once_it_is_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let proj = projects.join("-work-app");
-        fs::create_dir_all(&proj).unwrap();
-        let text = dir.path().join("text.bin");
-        let path = proj.join("a.jsonl");
-        let whole = user_line("half written");
-        let (head, tail) = whole.split_at(whole.len() - 10);
-        fs::write(&path, user_line("first") + head).unwrap();
-        let (idx, _) = build_index_at(&projects, &text, None, false, None);
-        assert_eq!(session(&idx, "a").message_count, 1, "the unfinished line isn't JSON yet");
-        append(&path, tail);
-        let (idx, _) = build_index_at(&projects, &text, Some(idx), false, None);
-        assert_eq!(session(&idx, "a").message_count, 2);
-        assert_eq!(session(&idx, "a").last_message, "half written");
-        let cache = TextCache::open(&text);
-        assert_eq!(text_of(&cache, &idx, "a"), "first\nhalf written\n");
-    }
-
-    #[test]
-    fn test_subagents_are_searched_and_noticed_when_they_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        let proj = projects.join("-work-app");
-        fs::create_dir_all(&proj).unwrap();
-        let text = dir.path().join("text.bin");
-        let path = proj.join("a.jsonl");
-        fs::write(&path, user_line("audit the index")).unwrap();
-        let (idx, _) = build_index_at(&projects, &text, None, false, None);
-
-        // A subagent starts: noticed though the transcript didn't change.
-        let sub = proj.join("a/subagents");
-        fs::create_dir_all(&sub).unwrap();
-        let said = serde_json::json!({"type": "assistant", "isSidechain": true,
-            "message": {"content": [{"type": "text", "text": "Found a flock race"}]}});
-        fs::write(sub.join("agent-x.jsonl"), format!("{}\n", said)).unwrap();
-        fs::write(sub.join("agent-x.meta.json"), r#"{"description":"Check the Locks"}"#).unwrap();
-        let (idx, changed) = build_index_at(&projects, &text, Some(idx), false, None);
-        assert!(changed);
-        let cache = TextCache::open(&text);
-        assert_eq!(text_of(&cache, &idx, "a"), "audit the index\n\u{1}check the locks\nfound a flock race\n");
-
-        // The transcript grows, the subagent doesn't: its text is kept.
-        append(&path, &user_line("thanks"));
-        let (idx, _) = build_index_at(&projects, &text, Some(idx), false, None);
-        let cache = TextCache::open(&text);
-        assert_eq!(
-            text_of(&cache, &idx, "a"),
-            "audit the index\nthanks\n\u{1}check the locks\nfound a flock race\n"
-        );
-        assert_eq!(session(&idx, "a").message_count, 2, "subagents' turns aren't the person's");
-
-        // Its description is rewritten, nothing else: read again.
-        fs::write(sub.join("agent-x.meta.json"), r#"{"description":"Check the flock calls"}"#).unwrap();
-        let (idx, changed) = build_index_at(&projects, &text, Some(idx), false, None);
-        assert!(changed);
-        let cache = TextCache::open(&text);
-        assert_eq!(
-            text_of(&cache, &idx, "a"),
-            "audit the index\nthanks\n\u{1}check the flock calls\nfound a flock race\n"
-        );
-    }
-
-    #[test]
-    fn test_agent_transcripts_are_not_sessions() {
-        assert!(is_session_file(Path::new("/p/-a/1b2c.jsonl")));
-        assert!(!is_session_file(Path::new("/p/-a/agent-a5c3eb79.jsonl")));
-        assert!(!is_session_file(Path::new("/p/-a/notes.txt")));
+        for bad in ["garbage", "d", "99999999999999999999d", "999999999999999w"] {
+            assert_eq!(parse_recent_filter(bad), None);
+        }
     }
 }

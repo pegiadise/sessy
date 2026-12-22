@@ -10,10 +10,7 @@ pub const KEEP_DAYS: u64 = 7;
 
 /// `<cache>/sessy/trash`.
 pub fn trash_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("sessy")
-        .join("trash")
+    crate::cache_dir::cache_dir().join("trash")
 }
 
 fn now_secs() -> u64 {
@@ -67,12 +64,12 @@ pub fn move_to_trash(
         return Err(e);
     }
     let companion = companion_dir(transcript);
-    if companion.is_dir() {
-        if let Some(dir_name) = companion.file_name() {
-            // If it won't move, it stays where it is (orphaned but intact)
-            // rather than being deleted for good.
-            let _ = fs::rename(&companion, slot.join(dir_name));
-        }
+    if companion.is_dir()
+        && let Some(dir_name) = companion.file_name()
+    {
+        // If it won't move, it stays where it is (orphaned but intact)
+        // rather than being deleted for good.
+        let _ = fs::rename(&companion, slot.join(dir_name));
     }
     Ok(slot)
 }

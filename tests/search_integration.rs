@@ -19,13 +19,10 @@ fn make_session(id: &str, name: &str, project: &str, tickets: Vec<&str>) -> Sess
         duration_secs: 0,
         timestamp: 0,
         file_size: 0,
-        file_mtime: 0,
         file_path: fixture("simple_session.jsonl"),
         cwd: String::new(),
         message_count: 0,
         tickets: tickets.into_iter().map(String::from).collect(),
-        text_offset: 0,
-        text_len: 0,
         name_lc: name.to_lowercase(),
         title_lc: name.to_lowercase(),
         project_lc: project.to_lowercase(),
@@ -37,6 +34,7 @@ fn make_session(id: &str, name: &str, project: &str, tickets: Vec<&str>) -> Sess
         changed_files_lc: String::new(),
         prs: vec![],
         recap: String::new(),
+        ..Default::default()
     }
 }
 
@@ -48,7 +46,7 @@ fn ticket_query_finds_ticketed_session_first() {
         make_session("b", "kerveros", "p", vec![]),
         t,
     ];
-    let cache = TextCache::open(std::path::Path::new("/does/not/exist"));
+    let cache = TextCache::default();
     let mut app = App::new(sessions, false, HashSet::new(), cache);
     app.search_query = "PROJ-123".into();
     app.apply_search();
@@ -58,7 +56,7 @@ fn ticket_query_finds_ticketed_session_first() {
 
 #[test]
 fn multi_token_and_match() {
-    let cache = TextCache::open(std::path::Path::new("/does/not/exist"));
+    let cache = TextCache::default();
     let sessions = vec![
         make_session("a", "kerveros encryption", "p", vec![]),
         make_session("b", "kerveros", "p", vec![]),

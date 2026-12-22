@@ -1,147 +1,137 @@
-use memmap2::Mmap;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+//! The sessions' searchable text, in one memory-mapped file. Text is only
+//! ever added at the end; the index (`index`) knows which parts belong to
+//! which transcript.
 
-pub fn text_cache_path() -> PathBuf {
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("sessy");
-    fs::create_dir_all(&cache_dir).ok();
-    cache_dir.join("text.bin")
+use crate::cache_dir::private_file;
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+
+/// A stretch of the file: whole lines of one transcript's text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
 }
 
-/// Mmap of the text cache. Empty (`len() == 0`) when the cache file is missing
-/// or empty; callers must check before slicing.
+/// Put `span` at the end of `spans`, as one with the last when it follows on
+/// from it.
+pub fn push_span(spans: &mut Vec<Span>, span: Span) {
+    if span.len == 0 {
+        return;
+    }
+    match spans.last_mut() {
+        Some(last) if last.offset + last.len == span.offset => last.len += span.len,
+        _ => spans.push(span),
+    }
+}
+
+/// The file, mapped for reading. Empty when it's missing or empty.
+#[derive(Default)]
 pub struct TextCache {
     mmap: Option<Mmap>,
 }
 
 impl TextCache {
     pub fn open(path: &Path) -> Self {
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(_) => return Self { mmap: None },
-        };
-        let metadata = match file.metadata() {
-            Ok(m) => m,
-            Err(_) => return Self { mmap: None },
-        };
-        if metadata.len() == 0 {
-            return Self { mmap: None };
-        }
-        let mmap = unsafe { Mmap::map(&file).ok() };
+        let mmap = File::open(path)
+            .ok()
+            .filter(|f| f.metadata().is_ok_and(|m| m.len() > 0))
+            // SAFETY: the file is sessy's own. It's never cut shorter than
+            // an index in use says it is, so what's read stays mapped.
+            .and_then(|f| unsafe { Mmap::map(&f).ok() });
         Self { mmap }
     }
 
-    pub fn len(&self) -> usize {
-        self.mmap.as_ref().map(|m| m.len()).unwrap_or(0)
+    pub fn len(&self) -> u64 {
+        self.mmap.as_ref().map_or(0, |m| m.len() as u64)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn slice(&self, offset: u64, len: u32) -> &[u8] {
-        let mmap = match &self.mmap {
-            Some(m) => m,
-            None => return &[],
-        };
-        let start = offset as usize;
-        let end = start.saturating_add(len as usize);
-        if end > mmap.len() {
-            return &[];
-        }
-        &mmap[start..end]
-    }
-}
-
-/// Writes `text.bin` atomically. Returns the per-session (offset, len) pairs
-/// in the order of the input.
-pub fn write_text_cache(path: &Path, chunks: &[&[u8]]) -> std::io::Result<Vec<(u64, u32)>> {
-    let (tmp, offsets) = write_text_cache_tmp(path, chunks)?;
-    commit_text_cache(&tmp, path)?;
-    Ok(offsets)
-}
-
-/// First half of `write_text_cache`: write the chunks to a temp file next to
-/// `path`. The caller drops any mmap of the old file (Windows can't replace
-/// a mapped file) and then calls `commit_text_cache`.
-pub fn write_text_cache_tmp(
-    path: &Path,
-    chunks: &[&[u8]],
-) -> std::io::Result<(PathBuf, Vec<(u64, u32)>)> {
-    // Per-process temp name: two sessy instances rebuilding at once must not
-    // interleave writes into the same file.
-    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
-    let write = || -> std::io::Result<Vec<(u64, u32)>> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        let mut out = Vec::with_capacity(chunks.len());
-        let mut offset: u64 = 0;
-        for chunk in chunks {
-            file.write_all(chunk)?;
-            out.push((offset, chunk.len() as u32));
-            offset += chunk.len() as u64;
-        }
-        file.sync_all()?;
-        Ok(out)
-    };
-    match write() {
-        Ok(out) => Ok((tmp, out)),
-        Err(e) => {
-            // A half-written temp file (disk full) is never picked up again.
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+    /// The text at `span`; empty when the file doesn't reach that far.
+    pub fn slice(&self, span: Span) -> &[u8] {
+        let range = usize::try_from(span.offset)
+            .ok()
+            .zip(usize::try_from(span.offset.saturating_add(span.len)).ok());
+        match (&self.mmap, range) {
+            (Some(mmap), Some((from, to))) => mmap.get(from..to).unwrap_or_default(),
+            _ => &[],
         }
     }
+
+    /// The text at each of `spans`.
+    pub fn slices(&self, spans: &[Span]) -> Vec<&[u8]> {
+        spans.iter().map(|&s| self.slice(s)).collect()
+    }
 }
 
-/// Second half of `write_text_cache`: move the temp file into place.
-pub fn commit_text_cache(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    if let Err(e) = fs::rename(tmp, path) {
-        let _ = fs::remove_file(tmp);
-        return Err(e);
-    }
-    Ok(())
+/// The file, open for adding text. One at a time (see `index::lock_cache`).
+pub struct TextWriter {
+    file: File,
+    /// Where text goes next.
+    end: u64,
 }
 
-/// Append `chunks` to `text.bin`, which must be exactly `expected_len` bytes
-/// long now, leaving every existing offset valid. Returns the new chunks'
-/// (offset, len) pairs. Fails (and the caller rewrites the file) when the
-/// file isn't the expected size before or after, e.g. because another sessy
-/// appended at the same time.
-pub fn append_text_cache(
-    path: &Path,
-    expected_len: u64,
-    chunks: &[&[u8]],
-) -> std::io::Result<Vec<(u64, u32)>> {
-    let changed = || std::io::Error::other("text cache changed underneath");
-    let mut file = OpenOptions::new().append(true).open(path)?;
-    if file.metadata()?.len() != expected_len {
-        return Err(changed());
+impl TextWriter {
+    pub fn create(path: &Path) -> std::io::Result<Self> {
+        let file = private_file().write(true).create(true).truncate(true).open(path)?;
+        Ok(Self { file, end: 0 })
     }
-    let total: usize = chunks.iter().map(|c| c.len()).sum();
-    let mut out = Vec::with_capacity(chunks.len());
-    let mut offset = expected_len;
-    let mut buf = Vec::with_capacity(total);
-    for chunk in chunks {
-        buf.extend_from_slice(chunk);
-        out.push((offset, chunk.len() as u32));
-        offset += chunk.len() as u64;
+
+    /// Carry on after the first `end` bytes. Anything past them was written
+    /// by an instance that couldn't record it: wiped, not cut off, since
+    /// reading a mapped file past its end kills the reader.
+    pub fn open(path: &Path, end: u64) -> std::io::Result<Self> {
+        let file = private_file().write(true).open(path)?;
+        let len = file.metadata()?.len();
+        let mut writer = Self { file, end };
+        // Best effort: it's written over next anyway.
+        let _ = writer.zero(end, len);
+        Ok(writer)
     }
-    if !buf.is_empty() {
-        // One write, so a concurrent appender can't land in the middle.
-        file.write_all(&buf)?;
-        file.sync_data()?;
+
+    pub fn end(&self) -> u64 {
+        self.end
     }
-    if file.metadata()?.len() != offset {
-        return Err(changed());
+
+    pub fn append(&mut self, text: &[u8]) -> std::io::Result<Span> {
+        self.write_at(self.end, text)?;
+        let span = Span { offset: self.end, len: text.len() as u64 };
+        self.end += span.len;
+        Ok(span)
     }
-    Ok(out)
+
+    /// Overwrite text that's no longer anyone's. The file keeps its length:
+    /// other instances may have it mapped.
+    pub fn wipe(&mut self, span: Span) -> std::io::Result<()> {
+        self.zero(span.offset, span.offset.saturating_add(span.len).min(self.end))
+    }
+
+    fn zero(&mut self, from: u64, to: u64) -> std::io::Result<()> {
+        const ZEROS: &[u8] = &[0; 64 << 10];
+        let mut at = from;
+        while at < to {
+            let n = ZEROS.len().min((to - at) as usize);
+            self.write_at(at, &ZEROS[..n])?;
+            at += n as u64;
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(at))?;
+        self.file.write_all(bytes)
+    }
+
+    /// Wait until everything is on disk.
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
 }
 
 #[cfg(test)]
@@ -150,44 +140,63 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_text_cache_roundtrip() {
+    fn text_is_read_back_where_it_was_put() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("text.bin");
-        let a = b"hello".as_slice();
-        let b = b"world!".as_slice();
-        let pairs = write_text_cache(&path, &[a, b]).unwrap();
-        assert_eq!(pairs[0], (0, 5));
-        assert_eq!(pairs[1], (5, 6));
-
+        let mut w = TextWriter::create(&path).unwrap();
+        let a = w.append(b"hello").unwrap();
+        let b = w.append(b"world!").unwrap();
         let cache = TextCache::open(&path);
-        assert_eq!(cache.slice(0, 5), b"hello");
-        assert_eq!(cache.slice(5, 6), b"world!");
-        assert_eq!(cache.slice(11, 1), b""); // out of range
+        assert_eq!(cache.slice(a), b"hello");
+        assert_eq!(cache.slice(b), b"world!");
+        assert_eq!(cache.slice(Span { offset: 11, len: 1 }), b"", "past the end");
+        assert_eq!(cache.slice(Span { offset: u64::MAX, len: 9 }), b"");
     }
 
     #[test]
-    fn test_append_keeps_old_offsets_and_checks_the_size() {
+    fn reopening_carries_on_after_what_was_recorded() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("text.bin");
-        write_text_cache(&path, &[b"hello".as_slice()]).unwrap();
-        let pairs = append_text_cache(&path, 5, &[b"abc".as_slice(), b"de".as_slice()]).unwrap();
-        assert_eq!(pairs, vec![(5, 3), (8, 2)]);
-        let cache = TextCache::open(&path);
-        assert_eq!(cache.slice(0, 5), b"hello");
-        assert_eq!(cache.slice(8, 2), b"de");
-        // The index expected a different file: refuse rather than misplace.
-        assert!(append_text_cache(&path, 4, &[b"x".as_slice()]).is_err());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 10);
-        // Nothing new: fine, nothing written.
-        assert_eq!(append_text_cache(&path, 10, &[]).unwrap(), vec![]);
+        let mut w = TextWriter::create(&path).unwrap();
+        let a = w.append(b"kept").unwrap();
+        let lost = w.append(b" lost").unwrap();
+        // Another instance still has it mapped, and looks after it's gone.
+        let mapped = TextCache::open(&path);
+        let mut w = TextWriter::open(&path, a.len).unwrap();
+        assert_eq!(mapped.slice(lost), [0; 5]);
+        let b = w.append(b"new").unwrap();
+        assert_eq!(b.offset, 4);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keptnew\0\0");
     }
 
     #[test]
-    fn test_text_cache_missing_file_safe() {
+    fn wiped_text_is_gone_and_the_rest_stays_put() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("does_not_exist.bin");
+        let path = dir.path().join("text.bin");
+        let mut w = TextWriter::create(&path).unwrap();
+        let secret = w.append(&b"secret".repeat(20_000)).unwrap();
+        let kept = w.append(b"kept").unwrap();
+        w.wipe(secret).unwrap();
         let cache = TextCache::open(&path);
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.slice(0, 5), b"");
+        assert!(cache.slice(secret).iter().all(|&b| b == 0));
+        assert_eq!(cache.slice(kept), b"kept");
+    }
+
+    #[test]
+    fn neighbouring_spans_become_one() {
+        let mut spans = Vec::new();
+        push_span(&mut spans, Span { offset: 0, len: 5 });
+        push_span(&mut spans, Span { offset: 5, len: 2 });
+        push_span(&mut spans, Span { offset: 7, len: 0 });
+        push_span(&mut spans, Span { offset: 9, len: 1 });
+        assert_eq!(spans, [Span { offset: 0, len: 7 }, Span { offset: 9, len: 1 }]);
+    }
+
+    #[test]
+    fn a_missing_file_is_empty() {
+        let dir = tempdir().unwrap();
+        let cache = TextCache::open(&dir.path().join("does_not_exist.bin"));
+        assert!(cache.is_empty());
+        assert_eq!(cache.slice(Span { offset: 0, len: 5 }), b"");
     }
 }

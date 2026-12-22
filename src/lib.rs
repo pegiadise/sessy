@@ -1,8 +1,10 @@
 pub mod app;
 pub mod as_written;
 pub mod bookmarks;
+pub mod cache_dir;
 pub mod clipboard;
 pub mod config;
+pub mod dates;
 pub mod export;
 pub mod fold;
 pub mod index;

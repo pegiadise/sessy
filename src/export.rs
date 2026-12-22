@@ -92,13 +92,10 @@ mod tests {
             duration_secs: 0,
             timestamp: 0,
             file_size: 0,
-            file_mtime: 0,
             file_path: PathBuf::new(),
             cwd: String::new(),
             message_count: 0,
             tickets: vec![],
-            text_offset: 0,
-            text_len: 0,
             name_lc: String::new(),
             title_lc: String::new(),
             project_lc: String::new(),
@@ -110,6 +107,7 @@ mod tests {
             changed_files_lc: String::new(),
             prs: vec![],
             recap: String::new(),
+            ..Default::default()
         };
         assert_eq!(export_filename(&s), "Fix-login---auth-1b2c3d4e.md");
         s.name = String::new();

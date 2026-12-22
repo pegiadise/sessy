@@ -4,6 +4,30 @@ All notable changes to sessy. The format follows [Keep a Changelog](https://keep
 
 Each version's section doubles as its GitHub release notes (`scripts/release-notes.sh vX.Y.Z`).
 
+## [1.7.0] - 2026-12-22
+
+### Added
+
+- The list is there at once: sessy shows the sessions of the last run and reads what's new in the background, filling the list in as it goes. The title says how far it is. Quitting early keeps what was read, and the next start goes on from there.
+- Sessions nobody sat at (`claude -p`, the Agent SDK) are hidden, so scripts no longer bury your own. `H` shows them, `is:headless` lists only them, and `headless = "show"` in the config always shows them. Pinned ones stay in the list.
+- `L` resumes with `--dangerously-skip-permissions`.
+- Subagents that ran as part of a workflow are searched too.
+
+### Changed
+
+- **`Enter` resumes with normal permissions.** It used to add `--dangerously-skip-permissions`; press `L` for that, or put `enter = "yolo"` in the config to have the old `Enter` back.
+- Indexing is faster and takes far less memory: one new line in a session with hundreds of subagents no longer reads all of them again, and big transcripts are read by several threads. On 10 GB of transcripts, catching up after a day takes 0.7 s, in the background, instead of a wait of 2 to 4 s, and a first run uses 0.35 GB of memory at its peak instead of 1.9 GB.
+- The search cache no longer grows with every start until it's twice its size; only new text is added to it.
+- The index has a new format, so the first start after the upgrade reads every session once more. The old cache files are removed after that.
+- Needs Rust 1.88 or newer to build. All direct dependencies are at their latest stable versions, and two that are no longer maintained (`bincode`, `chrono`) are replaced.
+
+### Fixed
+
+- Two seconds of blank screen at every start in terminals that don't answer a question about their keyboard support. It's no longer asked.
+- The text of deleted sessions stayed in the search cache. It's wiped at the next start now.
+- The search cache could be read by other users of the computer if they can enter your home folder. The cache folder and its files are private now.
+- A session could be marked as open when another program had got the process ID of the Claude Code that had it open (macOS and Linux).
+
 ## [1.6.0] - 2026-11-12
 
 ### Added
@@ -223,6 +247,7 @@ Covers 0.2.0 – 0.2.3.
 
 First release (0.1.0 – 0.1.10): a two-pane TUI to browse, search, preview, and resume Claude Code sessions.
 
+[1.7.0]: https://github.com/pegiadise/sessy/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/pegiadise/sessy/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/pegiadise/sessy/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/pegiadise/sessy/compare/v1.3.0...v1.4.0

@@ -238,7 +238,7 @@ mod tests {
             serde_json::json!({"type": "user", "message": {"content": text}}).to_string() + "\n"
         };
         std::fs::write(&path, line("one") + &line("two")).unwrap();
-        let mut app = App::new(Vec::new(), false, Default::default(), crate::text_cache::TextCache::open(&dir.path().join("none")));
+        let mut app = App::new(Vec::new(), false, Default::default(), Default::default());
         let mut tail = ConversationTail::new(false);
         let lines: Vec<_> = read_conversation(&path, &mut tail)
             .lines

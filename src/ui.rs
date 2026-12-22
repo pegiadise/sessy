@@ -1,4 +1,5 @@
 use crate::app::{App, Density, Focus, Scope, Snippet, SnippetPart, ViewMode};
+use crate::dates::{self, Date};
 use crate::input::TextInput;
 use crate::parser::Speaker;
 use crate::session::{format_duration, format_file_size, size_category, SessionMeta};
@@ -73,7 +74,7 @@ fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
             " Search ({}{}/{}) ",
             exact,
             app.filtered_indices.len(),
-            app.sessions.len()
+            app.listable_count()
         )
     } else {
         " Search ".to_string()
@@ -86,7 +87,7 @@ fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     if app.search_query.is_empty() {
         let hint = if focused {
-            "words, tickets, #PR · filters: project: branch: file: is:open|pinned|pr \
+            "words, tickets, #PR · filters: project: branch: file: is:open|pinned|pr|headless \
              after:7d before:2026-10-01 on:today"
         } else {
             "Press / to search, or paste"
@@ -196,12 +197,26 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .size_filter
         .map(|f| format!(" [{}]", f))
         .unwrap_or_default();
-    let counts = format!("({}/{})", app.filtered_indices.len(), app.sessions.len());
+    let counts = format!("({}/{})", app.filtered_indices.len(), app.listable_count());
     let mut title = format!(" Sessions · {}{} {} ", scope, filter, counts);
     // Narrow pane: the project's own name says enough.
-    if title.width() + 2 > area.width as usize {
-        if let (Scope::Current, Some(name)) = (app.scope, app.scope_root.as_ref().and_then(|r| r.file_name())) {
-            title = format!(" {}{} {} ", name.to_string_lossy(), filter, counts);
+    if title.width() + 2 > area.width as usize
+        && let (Scope::Current, Some(name)) = (app.scope, app.scope_root.as_ref().and_then(|r| r.file_name()))
+    {
+        title = format!(" {}{} {} ", name.to_string_lossy(), filter, counts);
+    }
+
+    // What else there is to know, as far as it fits.
+    let mut extras = Vec::new();
+    if let Some(percent) = app.indexing {
+        extras.push(format!("· reading {}% ", percent));
+    }
+    if app.hidden_headless > 0 {
+        extras.push(format!("· H: {} headless ", app.hidden_headless));
+    }
+    for extra in extras {
+        if title.width() + extra.width() + 2 <= area.width as usize {
+            title.push_str(&extra);
         }
     }
 
@@ -274,7 +289,7 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .fg(Color::Black)
         .bg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
-    let now = chrono::Local::now();
+    let today = dates::today();
 
     let mut lines: Vec<Line> = Vec::new();
     for (visual_idx, &real_idx) in app
@@ -312,7 +327,7 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
             },
             Span::raw(" "),
         ];
-        let ts = format!("{}  ", when_label(session.timestamp, now));
+        let ts = format!("{}  ", when_label(session.timestamp, today));
         line1_spans.push(Span::styled(ts.clone(), st.dim));
 
         // Compact rows end with the stats, right-aligned.
@@ -384,6 +399,9 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 format!(" · {}", msgs)
             };
+            if session.headless {
+                msgs_str.push_str(" · headless");
+            }
             let mut pr_str = pr_badge(session)
                 .map(|b| format!(" · {}", b))
                 .unwrap_or_default();
@@ -511,22 +529,17 @@ impl RowStyles {
 /// List timestamp, 12 columns: "today 14:32", a weekday for the past week
 /// ("Tue 09:15"), the date this year ("Oct 24 14:03"), or the date and year
 /// before that ("Oct 24  2025").
-pub fn when_label(timestamp: i64, now: chrono::DateTime<chrono::Local>) -> String {
-    use chrono::{Datelike, Local, TimeZone};
-    let chrono::LocalResult::Single(dt) = Local.timestamp_opt(timestamp, 0) else {
+pub fn when_label(timestamp: i64, today: Date) -> String {
+    let Some(time) = dates::local(timestamp) else {
         return format!("{:<12}", "?");
     };
-    let days_ago = (now.date_naive() - dt.date_naive()).num_days();
-    let label = if days_ago == 0 {
-        dt.format("today %H:%M").to_string()
-    } else if (1..7).contains(&days_ago) {
-        dt.format("%a %H:%M").to_string()
-    } else if dt.year() == now.year() {
-        dt.format("%b %e %H:%M").to_string()
-    } else {
-        dt.format("%b %e  %Y").to_string()
+    let format = match dates::days_between(today, time.date()) {
+        0 => "today %H:%M",
+        1..7 => "%a %H:%M",
+        _ if time.year() == today.year() => "%b %e %H:%M",
+        _ => "%b %e  %Y",
     };
-    format!("{:<12}", label)
+    format!("{:<12}", time.strftime(format).to_string())
 }
 
 /// The match line's text in `room` columns: each part windowed around its
@@ -594,10 +607,11 @@ fn window_around(text: &str, hit: usize, span: usize, width: usize) -> String {
         start -= 1;
         lead += cw(chars[start]);
     }
-    if start > 0 && !chars[start - 1].is_whitespace() {
-        if let Some(i) = chars[start..hit].iter().position(|c| c.is_whitespace()) {
-            start += i + 1;
-        }
+    if start > 0
+        && !chars[start - 1].is_whitespace()
+        && let Some(i) = chars[start..hit].iter().position(|c| c.is_whitespace())
+    {
+        start += i + 1;
     }
     // Room for the text between the ellipses.
     let budget = width - usize::from(start > 0);
@@ -613,12 +627,11 @@ fn window_around(text: &str, hit: usize, span: usize, width: usize) -> String {
             used -= cw(chars[end]);
         }
         let keep = span_end.clamp(start, end);
-        if !chars[end].is_whitespace() {
-            if let Some(i) = chars[keep..end].iter().rposition(|c| c.is_whitespace()) {
-                if end - (keep + i) <= WORD_SLACK {
-                    end = keep + i;
-                }
-            }
+        if !chars[end].is_whitespace()
+            && let Some(i) = chars[keep..end].iter().rposition(|c| c.is_whitespace())
+            && end - (keep + i) <= WORD_SLACK
+        {
+            end = keep + i;
         }
     }
     let mut out = String::new();
@@ -641,6 +654,9 @@ fn tier_divider(label: &str, width: usize) -> String {
 }
 
 fn empty_list_message(app: &App) -> String {
+    if let (Some(percent), true) = (app.indexing, app.search_query.is_empty()) {
+        return format!("Reading your sessions… {}%", percent);
+    }
     if app.sessions.is_empty() {
         return format!(
             "No Claude Code sessions found in {}.",
@@ -661,6 +677,10 @@ fn empty_list_message(app: &App) -> String {
     }
     if app.scope == Scope::Current && app.scope_root.is_some() {
         hints.push("a  shows all projects");
+    }
+    let headless = format!("H  shows {} headless runs (claude -p, SDK)", app.hidden_headless);
+    if app.hidden_headless > 0 {
+        hints.push(&headless);
     }
     if !hints.is_empty() {
         msg.push_str("\n\n");
@@ -721,16 +741,13 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    use chrono::{Datelike, Local, NaiveDate, TimeZone};
-
-    let today = Local::now().date_naive();
+    let today = dates::today();
     let num_weeks: usize = ((inner.width as usize).saturating_sub(5)) / 2;
     let num_weeks = num_weeks.clamp(4, 26);
 
     // Find the Monday of the earliest week we'll show
-    let days_since_monday = today.weekday().num_days_from_monday();
-    let this_monday = today - chrono::Duration::days(days_since_monday as i64);
-    let start_date = this_monday - chrono::Duration::weeks(num_weeks as i64 - 1);
+    let days_since_monday = i64::from(today.weekday().to_monday_zero_offset());
+    let start_date = dates::add_days(today, -days_since_monday - 7 * (num_weeks as i64 - 1));
     app.timeline_start = Some(start_date);
     // A selection that scrolled out of view (narrower pane) snaps back in.
     if app.timeline_selected() < start_date {
@@ -741,14 +758,17 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Count sessions per date, honoring the scope and size filter so the
     // heatmap matches the list Enter opens.
-    let mut counts: std::collections::HashMap<NaiveDate, u32> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<Date, u32> = std::collections::HashMap::new();
     let sized = |s: &SessionMeta| app.size_filter.is_none_or(|c| size_category(s.file_size) == c);
-    for s in app.sessions.iter().filter(|s| app.in_scope(s) && sized(s)) {
-        if let chrono::LocalResult::Single(dt) = Local.timestamp_opt(s.timestamp, 0) {
-            let date = dt.date_naive();
-            if date >= start_date && date <= today {
-                *counts.entry(date).or_insert(0) += 1;
-            }
+    for s in app
+        .sessions
+        .iter()
+        .filter(|s| app.in_scope(s) && sized(s) && !app.is_hidden_headless(s))
+    {
+        if let Some(date) = dates::local_day(s.timestamp)
+            && (start_date..=today).contains(&date)
+        {
+            *counts.entry(date).or_insert(0) += 1;
         }
     }
 
@@ -756,10 +776,9 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Month labels row
     let mut month_spans: Vec<Span> = vec![Span::raw("    ")]; // left padding for day labels
-    let mut prev_month = 0u32;
+    let mut prev_month = 0;
     for w in 0..num_weeks {
-        let week_start = start_date + chrono::Duration::weeks(w as i64);
-        let month = week_start.month();
+        let month = dates::add_days(start_date, 7 * w as i64).month();
         if month != prev_month {
             let name = month_abbrev(month);
             month_spans.push(Span::styled(
@@ -782,9 +801,7 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
         )];
 
         for w in 0..num_weeks {
-            let date = start_date
-                + chrono::Duration::weeks(w as i64)
-                + chrono::Duration::days(day_idx as i64);
+            let date = dates::add_days(start_date, (7 * w + day_idx) as i64);
             if date > today {
                 spans.push(Span::raw("  "));
                 continue;
@@ -813,7 +830,7 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let picked = counts.get(&selected).copied().unwrap_or(0);
     lines.push(Line::from(vec![
         Span::styled(
-            format!("  {}", selected.format("%a %b %e %Y")),
+            format!("  {}", selected.strftime("%a %b %e %Y")),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         Span::raw(match picked {
@@ -837,7 +854,7 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let max_day = counts
         .iter()
         .max_by_key(|&(d, v)| (*v, *d))
-        .map(|(d, c)| format!("{} ({})", d.format("%b %e"), c))
+        .map(|(d, c)| format!("{} ({})", d.strftime("%b %e"), c))
         .unwrap_or_else(|| "—".to_string());
 
     lines.push(Line::from(vec![
@@ -884,7 +901,7 @@ fn heatmap_cell(count: u32) -> (char, Color) {
     }
 }
 
-fn month_abbrev(month: u32) -> &'static str {
+fn month_abbrev(month: i8) -> &'static str {
     match month {
         1 => "Ja",
         2 => "Fe",
@@ -1386,6 +1403,9 @@ fn session_badges(s: &SessionMeta, live: Option<crate::live::LiveSession>) -> St
         Some(_) => parts.push("● open elsewhere".to_string()),
         None => {}
     }
+    if s.headless {
+        parts.push("headless".to_string());
+    }
     let mode = match s.permission_mode.as_str() {
         "bypassPermissions" => "yolo",
         "acceptEdits" => "accept",
@@ -1437,7 +1457,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("g G  Home End", "first / last"),
                 ("PgUp PgDn", "page"),
                 ("Enter", enter),
-                ("l", "resume (normal permissions)"),
+                ("l  L", "resume with normal permissions / skipping them"),
                 ("F", "resume as a fork (new session id)"),
                 ("c", "copy the resume command"),
                 ("p", "print session id and exit"),
@@ -1446,6 +1466,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("s", "sort: date · size · duration · messages"),
                 ("a", "scope: this project ↔ all projects"),
                 ("1-4  0", "size filter: quick…massive / clear"),
+                ("H", "show / hide headless runs (claude -p, SDK)"),
                 ("b", "pin to top"),
                 ("r", "rename (same as Claude Code's /rename)"),
                 ("o", "open the linked pull request"),
@@ -1465,7 +1486,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("[ ]", "previous / next message you wrote"),
                 ("/  n N", "find in conversation / next, previous hit"),
                 ("", "(a session search's words are marked already)"),
-                ("Enter l F p", "resume / print, as in the list"),
+                ("Enter l L F p", "resume / print, as in the list"),
                 ("", "(Enter: next hit while a find is active)"),
                 ("T", "show tool calls"),
                 ("f", "show changed files"),
@@ -1478,6 +1499,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("branch:  file:", "branch / a changed file's path contains"),
                 ("is:open", "open in a running Claude Code"),
                 ("is:pinned  is:pr", "pinned / has a linked pull request"),
+                ("is:headless", "run by a script (claude -p, SDK)"),
                 ("after:7d", "active in the last 7 days (h d w m, or a date)"),
                 ("before:2026-10-01", "last active before that day"),
                 ("on:today", "active that day (today, yesterday, a date)"),
@@ -1975,10 +1997,8 @@ mod tests {
 
     #[test]
     fn test_when_label() {
-        use chrono::{Local, TimeZone};
-        let at = |y, mo, d, h, mi| Local.with_ymd_and_hms(y, mo, d, h, mi, 0).single().unwrap();
-        let now = at(2026, 11, 12, 15, 0); // a Thursday
-        let ts = |y, mo, d, h, mi| at(y, mo, d, h, mi).timestamp();
+        use crate::dates::at as ts;
+        let now = Date::constant(2026, 11, 12); // a Thursday
         assert_eq!(when_label(ts(2026, 11, 12, 9, 5), now), "today 09:05 ");
         assert_eq!(when_label(ts(2026, 11, 11, 23, 59), now), "Wed 23:59   ");
         assert_eq!(when_label(ts(2026, 11, 6, 8, 0), now), "Fri 08:00   ");
@@ -2067,7 +2087,7 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         let mut app = sessions(1);
         app.text_cache = crate::text_cache::TextCache::open(&path);
-        app.sessions[0].text_len = text.len() as u32;
+        app.sessions[0].text = vec![crate::text_cache::Span { offset: 0, len: text.len() as u64 }];
         app.search_query = "release tokio".into();
         app.apply_search();
         app.zoom = true;
@@ -2082,23 +2102,46 @@ mod tests {
 
     #[test]
     fn test_a_hit_in_a_subagent_says_so() {
-        let text = "the session itself\n\u{1}check the locks\nfound a flock race\n";
+        let text = "found a flock race\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("text.bin");
         std::fs::write(&path, text).unwrap();
         let mut app = sessions(1);
         app.text_cache = crate::text_cache::TextCache::open(&path);
-        app.sessions[0].text_len = text.len() as u32;
+        app.sessions[0].subagents = vec![crate::session::SubagentText {
+            description: "Check the Locks".into(),
+            text: vec![crate::text_cache::Span { offset: 0, len: text.len() as u64 }],
+            ..Default::default()
+        }];
         app.search_query = "flock".into();
         app.apply_search();
         app.zoom = true;
         let screen = render(&mut app, 100, 12);
-        // No meta file to read the description as written: the folded one.
         assert!(
-            screen.contains("└ subagent \"check the locks\": found a flock race"),
+            screen.contains("└ subagent \"Check the Locks\": found a flock race"),
             "{}",
             screen
         );
+    }
+
+    #[test]
+    fn test_the_list_says_what_is_hidden_and_how_far_reading_is() {
+        let mut app = sessions(3);
+        app.sessions[0].headless = true;
+        app.indexing = Some(43);
+        app.zoom = true;
+        app.rebuild_view();
+        let screen = render(&mut app, 100, 12);
+        assert!(screen.contains("(2/2) · reading 43% · H: 1 headless "), "{}", screen);
+        assert!(!screen.contains("· headless"), "{}", screen);
+        app.toggle_headless();
+        app.status_message = None;
+        let screen = render(&mut app, 100, 20);
+        assert!(screen.contains("(3/3) · reading 43% ") && screen.contains("· headless"), "{}", screen);
+
+        let mut app = App::new(Vec::new(), false, Default::default(), Default::default());
+        app.indexing = Some(7);
+        assert!(render(&mut app, 100, 12).contains("Reading your sessions… 7%"));
     }
 
     fn render(app: &mut App, w: u16, h: u16) -> String {
@@ -2124,13 +2167,10 @@ mod tests {
                 duration_secs: 600,
                 timestamp: 1_700_000_000 - i as i64 * 60,
                 file_size: 2048,
-                file_mtime: 0,
                 file_path: std::path::PathBuf::from(format!("/does/not/exist/{}.jsonl", i)),
                 cwd: String::new(),
                 message_count: 3,
                 tickets: vec![],
-                text_offset: 0,
-                text_len: 0,
                 name_lc: format!("session number {}", i),
                 title_lc: format!("first message {}", i),
                 project_lc: "proj".into(),
@@ -2142,9 +2182,10 @@ mod tests {
                 changed_files_lc: String::new(),
                 prs: vec![],
                 recap: String::new(),
+                ..Default::default()
             })
             .collect();
-        let cache = crate::text_cache::TextCache::open(std::path::Path::new("/does/not/exist"));
+        let cache = crate::text_cache::TextCache::default();
         let mut app = App::new(list, false, Default::default(), cache);
         app.rebuild_view();
         app
@@ -2207,17 +2248,10 @@ mod tests {
 
     #[test]
     fn test_timeline_picks_a_day_and_lists_it() {
-        use chrono::TimeZone;
         let mut app = sessions(3);
-        let today = chrono::Local::now().date_naive();
-        let at = |d: chrono::NaiveDate, h| {
-            chrono::Local
-                .from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap())
-                .earliest()
-                .unwrap()
-                .timestamp()
-        };
-        let yesterday = today.pred_opt().unwrap();
+        let today = dates::today();
+        let at = |d: Date, h| crate::dates::at(d.year(), d.month(), d.day(), h, 0);
+        let yesterday = today.yesterday().unwrap();
         app.sessions[0].timestamp = at(today, 9);
         app.sessions[1].timestamp = at(yesterday, 9);
         app.sessions[2].timestamp = at(yesterday, 15);
@@ -2225,7 +2259,7 @@ mod tests {
         app.view_mode = ViewMode::Timeline;
 
         let screen = render(&mut app, 140, 30);
-        assert!(screen.contains(&today.format("%a %b %e %Y").to_string()));
+        assert!(screen.contains(&today.strftime("%a %b %e %Y").to_string()));
         assert!(screen.contains("1 session"), "today's count");
         app.timeline_move(7);
         assert_eq!(app.timeline_selected(), today, "never past today");
@@ -2236,7 +2270,7 @@ mod tests {
 
         app.pick_timeline_day();
         assert_eq!(app.view_mode, ViewMode::Normal);
-        assert_eq!(app.search_query.text(), format!("on:{}", yesterday.format("%Y-%m-%d")));
+        assert_eq!(app.search_query.text(), format!("on:{}", yesterday));
         let shown: Vec<&str> = app
             .filtered_indices
             .iter()
@@ -2251,7 +2285,7 @@ mod tests {
         app.pick_timeline_day();
         assert_eq!(
             app.search_query.text(),
-            format!("deploy is:pinned on:{}", today.format("%Y-%m-%d"))
+            format!("deploy is:pinned on:{}", today)
         );
 
         // The count follows the size filter, as the list does.

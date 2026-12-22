@@ -1,4 +1,4 @@
-use sessy::{app, bookmarks, config, index, live, preview, session, text_cache, trash, ui};
+use sessy::{app, bookmarks, config, index, live, preview, session, trash, ui};
 use app::{App, AppAction, Focus, Scope, ViewMode};
 use clap::Parser;
 use crossterm::event::{
@@ -30,7 +30,7 @@ struct Cli {
     #[arg(long, short)]
     all: bool,
 
-    /// Force full re-index, ignoring cache
+    /// Read every session again, ignoring the cache
     #[arg(long)]
     rebuild_index: bool,
 
@@ -62,56 +62,40 @@ fn main() -> io::Result<()> {
         None => None,
     };
 
-    // Build index: load → build → save under the cache lock, so another
-    // instance starting at the same time waits instead of interleaving.
-    let lock = index::lock_cache();
-    index::sweep_stale_temp_files();
-    let cached = if cli.rebuild_index {
-        None
-    } else {
-        index::load_cached_index()
+    let since = recent_secs.map(|secs| unix_now().saturating_sub(secs as i64));
+    let project = cli.project.as_ref().map(|p| p.to_lowercase());
+    let wanted = |s: &session::SessionMeta| {
+        project.as_ref().is_none_or(|p| s.project.to_lowercase().contains(p))
+            && since.is_none_or(|t| s.timestamp >= t)
     };
 
-    let (mut idx, changed) = build_index_reporting_progress(cached, cli.rebuild_index);
-    idx.sessions.sort_by_key(|s| std::cmp::Reverse(s.timestamp));
-
-    // Save index before applying runtime filters (and only when it changed).
-    if changed {
-        index::save_index(&idx);
-    }
-    // Map text.bin before letting another instance rewrite it: these
-    // offsets belong to this file.
-    let tc = text_cache::TextCache::open(&text_cache::text_cache_path());
-    drop(lock);
-
-    // Apply filters
-    if let Some(ref project_filter) = cli.project {
-        let filter_lower = project_filter.to_lowercase();
-        idx.sessions
-            .retain(|s| s.project.to_lowercase().contains(&filter_lower));
-    }
-
-    if let Some(secs) = recent_secs {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let cutoff = now.saturating_sub(secs as i64);
-        idx.sessions.retain(|s| s.timestamp >= cutoff);
-    }
-
+    let index = index::Index::default();
     // Purge: delete tiny old sessions. Runs after the CLI filters so
     // `--project X --purge` only touches that project's sessions.
     if cli.purge {
-        return run_purge(&idx);
+        let mut sessions = read_index(&index, cli.rebuild_index);
+        sessions.retain(&wanted);
+        return run_purge(&sessions, &index);
     }
+
+    // List what the last run knew right away; what's new since is read in
+    // the background and the list follows (`follow_index`). Most starts are
+    // done with that before anyone would notice, so give them the chance.
+    let upgraded = index.is_from_an_older_version();
+    let cached = if cli.rebuild_index { None } else { index.cached() };
+    let had_cache = cached.is_some();
+    let mut indexer = index::Indexer::start(index, cli.rebuild_index);
+    let first = indexer.wait(Duration::from_millis(100)).or(cached);
+    let (mut sessions, tc, index_error) =
+        first.map(|u| (u.sessions, u.text, u.error)).unwrap_or_default();
+    sessions.retain(&wanted);
 
     // Load bookmarks
     let bookmarks = bookmarks::load_bookmarks();
 
     // Run TUI
     let (cfg, cfg_warning) = config::load();
-    let mut app = App::new(idx.sessions, cli.print, bookmarks, tc);
+    let mut app = App::new(sessions, cli.print, bookmarks, tc);
     app.bookmarks_file = Some(bookmarks::bookmarks_path());
     app.trash_dir = Some(trash::trash_dir());
     trash::prune(&trash::trash_dir());
@@ -131,11 +115,23 @@ fn main() -> io::Result<()> {
     app.sort_mode = cfg.sort_mode();
     app.show_tools = cfg.show_tool_activity;
     app.enter_yolo = cfg.enter_is_yolo();
+    app.show_headless = cfg.shows_headless();
+    app.indexing = indexer.running().then(|| indexer.progress.percent());
     app.rebuild_view(); // apply scope filter + bookmark floating on initial load
-    app.widen_scope_if_empty();
-    if let Some(warning) = cfg_warning {
-        app.set_status(warning);
+    // (Without a cache, what's there so far says little.)
+    if had_cache || !indexer.running() {
+        app.widen_scope_if_empty();
     }
+    let warnings: Vec<String> =
+        index_error.map(|e| index_error_status(&e)).into_iter().chain(cfg_warning).collect();
+    if !warnings.is_empty() {
+        app.set_status(warnings.join(" · "));
+    } else if upgraded && !cfg.enter_is_set {
+        app.set_status(
+            "New: Enter resumes with normal permissions, L skips them (config: enter = \"yolo\")".to_string(),
+        );
+    }
+    let mut feed = IndexFeed { indexer, waiting: None, since: Instant::now(), wanted: &wanted };
 
     discard_type_ahead();
 
@@ -143,7 +139,7 @@ fn main() -> io::Result<()> {
     // (`claude --resume $(sessy --print)`), so the TUI must render on stderr,
     // keeping stdout clean for the selected session ID.
     let result = if cli.print {
-        run_tui_on_stderr(&mut app)
+        run_tui_on_stderr(&mut app, &mut feed)
     } else {
         let mut terminal = ratatui::init();
         restore_terminal_on_panic(false);
@@ -157,7 +153,7 @@ fn main() -> io::Result<()> {
         if app.mouse {
             let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
         }
-        let result = run_event_loop(&mut terminal, &mut app);
+        let result = run_event_loop(&mut terminal, &mut app, &mut feed);
         if app.mouse {
             let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
         }
@@ -166,6 +162,10 @@ fn main() -> io::Result<()> {
         ratatui::restore();
         result
     };
+    // Closed while still reading: keep what's read for next time.
+    if feed.indexer.running() {
+        feed.indexer.stop(Duration::from_millis(500));
+    }
     result?;
 
     // Handle post-TUI actions
@@ -173,53 +173,102 @@ fn main() -> io::Result<()> {
     std::process::exit(code);
 }
 
-/// Build the index, showing a progress line on stderr when it takes more
-/// than a moment (the first run reads every session file).
-fn build_index_reporting_progress(
-    cached: Option<index::SessionIndex>,
-    rebuild: bool,
-) -> (index::SessionIndex, bool) {
-    use std::io::{IsTerminal, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
-    let progress = index::Progress::default();
-    let finished = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        if io::stderr().is_terminal() {
-            scope.spawn(|| {
-                let started = Instant::now();
-                let mut last_shown: Option<Instant> = None;
-                // Short naps so a warm start (done in milliseconds) isn't
-                // held up waiting for this thread.
-                while !finished.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(10));
-                    let total = progress.total.load(Ordering::Relaxed);
-                    if total == 0
-                        || started.elapsed() < Duration::from_millis(500)
-                        || last_shown.is_some_and(|t| t.elapsed() < Duration::from_millis(100))
-                    {
-                        continue;
-                    }
-                    let done = progress.done.load(Ordering::Relaxed).min(total);
-                    eprint!(
-                        "\r\x1b[2Ksessy: indexing sessions {}/{} ({}%)",
-                        done,
-                        total,
-                        done * 100 / total
-                    );
-                    let _ = io::stderr().flush();
-                    last_shown = Some(Instant::now());
-                }
-                if last_shown.is_some() {
-                    eprint!("\r\x1b[2K");
-                    let _ = io::stderr().flush();
-                }
-            });
+/// What the background index finds, on its way to the list.
+struct IndexFeed<'a> {
+    indexer: index::Indexer,
+    /// Came in while the list couldn't change.
+    waiting: Option<index::Update>,
+    since: Instant,
+    /// The command line's `--project` and `--recent`.
+    wanted: &'a dyn Fn(&session::SessionMeta) -> bool,
+}
+
+impl IndexFeed<'_> {
+    /// Bring the list up to date with the index. Returns whether to redraw.
+    fn follow(&mut self, app: &mut App) -> bool {
+        let mut dirty = false;
+        if let Some(update) = self.indexer.poll() {
+            if update.error.is_some() {
+                // The text shown until now was never saved, so another
+                // instance may write over it, open prompt here or not.
+                app.text_cache = Default::default();
+            }
+            self.waiting = Some(update);
         }
-        let idx = index::build_index(cached, rebuild, Some(&progress));
-        finished.store(true, Ordering::Relaxed);
-        idx
-    })
+        let indexing = self.indexer.running().then(|| self.indexer.progress.percent());
+        if indexing != app.indexing {
+            app.indexing = indexing;
+            dirty = true;
+        }
+        // Not under an open prompt, nor while a search is about to run.
+        if app.view_frozen() || app.search_dirty {
+            return dirty;
+        }
+        let Some(mut update) = self.waiting.take() else {
+            return dirty;
+        };
+        // By now someone is reading: the selection stays where it is.
+        app.touched |= self.since.elapsed() > Duration::from_secs(1);
+        update.sessions.retain(self.wanted);
+        app.replace_sessions(update.sessions, update.text);
+        app.undo_widening();
+        if update.finished {
+            app.widen_scope_if_empty();
+        }
+        if let Some(e) = update.error {
+            app.set_status(index_error_status(&e));
+        }
+        preview::request_preview(app);
+        true
+    }
+}
+
+fn index_error_status(e: &str) -> String {
+    format!("Can't write the search index, so only titles are searched: {}", e)
+}
+
+/// Bring the index up to date and wait for it, with a progress line on
+/// stderr when it takes more than a moment.
+fn read_index(index: &index::Index, rebuild: bool) -> Vec<session::SessionMeta> {
+    use std::io::{IsTerminal, Write};
+    use std::sync::atomic::Ordering;
+
+    let mut indexer = index::Indexer::start(index.clone(), rebuild);
+    let mut sessions = Vec::new();
+    let mut shown = false;
+    loop {
+        if let Some(update) = indexer.wait(Duration::from_millis(500)) {
+            sessions = update.sessions;
+            if let Some(e) = update.error {
+                eprintln!("sessy: can't write the search index: {}", e);
+            }
+        }
+        if !indexer.running() {
+            break;
+        }
+        if io::stderr().is_terminal() {
+            let progress = &indexer.progress;
+            if progress.waiting.load(Ordering::Relaxed) {
+                eprint!("\r\x1b[2Ksessy: waiting for another sessy to finish reading");
+            } else {
+                eprint!("\r\x1b[2Ksessy: reading sessions ({}%)", progress.percent());
+            }
+            let _ = io::stderr().flush();
+            shown = true;
+        }
+    }
+    if shown {
+        eprint!("\r\x1b[2K");
+        let _ = io::stderr().flush();
+    }
+    sessions
 }
 
 /// The directory `Scope::Current` covers: the enclosing git checkout, so
@@ -255,7 +304,7 @@ fn discard_type_ahead() {
 
 /// Set up and tear down a terminal on stderr (mirror of `ratatui::init()`/
 /// `restore()`, which are hardwired to stdout).
-fn run_tui_on_stderr(app: &mut App) -> io::Result<()> {
+fn run_tui_on_stderr(app: &mut App, feed: &mut IndexFeed) -> io::Result<()> {
     use crossterm::cursor::Show;
     use crossterm::terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -273,7 +322,7 @@ fn run_tui_on_stderr(app: &mut App) -> io::Result<()> {
         let _ = crossterm::execute!(io::stderr(), EnableMouseCapture);
     }
     let result = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stderr()))
-        .and_then(|mut terminal| run_event_loop(&mut terminal, app));
+        .and_then(|mut terminal| run_event_loop(&mut terminal, app, feed));
     if app.mouse {
         let _ = crossterm::execute!(io::stderr(), DisableMouseCapture);
     }
@@ -315,27 +364,21 @@ fn restore_terminal_on_panic(on_stderr: bool) {
     }));
 }
 
-/// Enable the kitty keyboard protocol when the terminal supports it, so
-/// modifier combinations like Cmd+Backspace and Alt+Backspace reach the app.
-/// Returns whether the flags were pushed.
+/// Ask for the kitty keyboard protocol, so modifier combinations like
+/// Cmd+Backspace and Alt+Backspace reach the app. Returns whether it was
+/// asked for.
 ///
-/// Skipped when stdout isn't a terminal: crossterm's support probe opens
-/// /dev/tty read-only, fails to write its query there, and falls back to
-/// stdout — which under `$(sessy --print)` would prepend `ESC[?u ESC[c` to
-/// the captured session ID.
+/// Terminals without it ignore the request, so it's sent without checking
+/// first: the check waits two seconds for a terminal that doesn't answer,
+/// and (with stdout captured by `$(sessy --print)`) puts its question in
+/// front of the session ID. Windows consoles don't take it at all.
 fn push_keyboard_enhancement<W: io::Write>(out: &mut W) -> bool {
-    use std::io::IsTerminal;
-    if io::stdout().is_terminal()
-        && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
-    {
-        crossterm::execute!(
+    cfg!(unix)
+        && crossterm::execute!(
             out,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok()
-    } else {
-        false
-    }
 }
 
 fn pop_keyboard_enhancement<W: io::Write>(out: &mut W, pushed: bool) {
@@ -389,15 +432,11 @@ fn purge_pins() -> std::collections::HashSet<String> {
     })
 }
 
-fn run_purge(idx: &index::SessionIndex) -> io::Result<()> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+fn run_purge(sessions: &[session::SessionMeta], index: &index::Index) -> io::Result<()> {
+    let now = unix_now();
     let pins = purge_pins();
     let open = live::scan(&live::sessions_dir());
-    let to_purge: Vec<&session::SessionMeta> = idx
-        .sessions
+    let to_purge: Vec<&session::SessionMeta> = sessions
         .iter()
         .filter(|s| purgeable(s, &pins, &open, now))
         .collect();
@@ -424,10 +463,16 @@ fn run_purge(idx: &index::SessionIndex) -> io::Result<()> {
     if cfg!(windows) {
         println!("Close Claude Code first: on Windows sessy can't tell which sessions are open.");
     }
+    // The list hides these, so say they're among them.
+    let headless = match to_purge.iter().filter(|s| s.headless).count() {
+        0 => String::new(),
+        n => format!("; {} of them headless runs (claude -p, SDK)", n),
+    };
     println!(
-        "Found {} sessions < 15 KB and older than 2 days ({}). Delete all permanently? [y/N]",
+        "Found {} sessions < 15 KB and older than 2 days ({}{}). Delete all permanently? [y/N]",
         to_purge.len(),
-        projects.join(", ")
+        projects.join(", "),
+        headless
     );
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -452,9 +497,8 @@ fn run_purge(idx: &index::SessionIndex) -> io::Result<()> {
                 deleted += 1;
             }
         }
-        // No index save needed: the next launch simply won't find the deleted
-        // files on disk, and stale cache entries keyed by missing paths are
-        // ignored by the incremental rebuild.
+        // What they said goes from the search index too.
+        read_index(index, false);
         if kept > 0 {
             println!("Purged {} sessions; kept {} opened, pinned or written to meanwhile.", deleted, kept);
         } else {
@@ -536,6 +580,7 @@ fn handle_post_tui_action(app: &App) -> i32 {
 fn run_event_loop<B: ratatui::backend::Backend<Error = io::Error>>(
     terminal: &mut ratatui::Terminal<B>,
     app: &mut App,
+    feed: &mut IndexFeed,
 ) -> io::Result<()> {
     preview::request_preview(app);
 
@@ -544,6 +589,7 @@ fn run_event_loop<B: ratatui::backend::Backend<Error = io::Error>>(
     let mut last_live_scan = Instant::now();
     let mut last_follow = Instant::now();
     loop {
+        dirty |= feed.follow(app);
         // Sessions opening and closing elsewhere; a handful of tiny files.
         if last_live_scan.elapsed() >= Duration::from_secs(2) {
             last_live_scan = Instant::now();
@@ -612,6 +658,7 @@ fn run_event_loop<B: ratatui::backend::Backend<Error = io::Error>>(
 /// Handle a burst of events read at once. Returns whether to redraw.
 fn handle_burst(app: &mut App, burst: Vec<Event>) -> bool {
     let mut dirty = false;
+    app.touched |= burst.iter().any(|e| matches!(e, Event::Key(_) | Event::Paste(_) | Event::Mouse(_)));
     let mut events = burst.into_iter().peekable();
     while let Some(event) = events.next() {
         // In the list or preview, text the terminal typed out (see
@@ -1115,9 +1162,7 @@ fn handle_preview_key(app: &mut App, key: KeyEvent) {
         // browser's find bar), never an accidental resume.
         KeyCode::Enter if app.preview_search_active() => app.next_preview_match(),
         // Otherwise picking from the preview works like picking from the list.
-        KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('p') | KeyCode::Char('F') => {
-            pick_selected(app, key.code)
-        }
+        KeyCode::Enter | KeyCode::Char('l' | 'L' | 'p' | 'F') => pick_selected(app, key.code),
         KeyCode::Char('T') => {
             app.toggle_tools();
             preview::request_preview(app);
@@ -1132,8 +1177,8 @@ fn handle_preview_key(app: &mut App, key: KeyEvent) {
 }
 
 /// The "pick this session" keys, from the list or the preview: Enter
-/// resumes as configured, `l` with normal permissions, `F` as a fork, `p`
-/// prints the ID. In --print mode every one of them prints: launching
+/// resumes as configured, `l` with normal permissions, `L` without any,
+/// `F` as a fork, `p` prints the ID. In --print mode every one of them prints: launching
 /// claude inside `$(sessy --print)` would capture its output.
 fn pick_selected(app: &mut App, code: KeyCode) {
     let Some(&idx) = app.filtered_indices.get(app.selected) else {
@@ -1142,6 +1187,7 @@ fn pick_selected(app: &mut App, code: KeyCode) {
     let action = match code {
         _ if app.print_mode => AppAction::Print(idx),
         KeyCode::Enter if app.enter_yolo => AppAction::LaunchDangerously(idx),
+        KeyCode::Char('L') => AppAction::LaunchDangerously(idx),
         KeyCode::Enter | KeyCode::Char('l') => AppAction::Launch(idx),
         KeyCode::Char('F') => AppAction::Fork(idx),
         KeyCode::Char('p') => AppAction::Print(idx),
@@ -1231,13 +1277,15 @@ fn handle_list_key(app: &mut App, key: KeyEvent) {
             app.move_to_bottom();
             preview::request_preview(app);
         }
-        KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('p') | KeyCode::Char('F')
-            if has_selection =>
-        {
+        KeyCode::Enter | KeyCode::Char('l' | 'L' | 'p' | 'F') if has_selection => {
             pick_selected(app, key.code)
         }
         KeyCode::Char('u') => {
             app.undo_delete();
+            preview::request_preview(app);
+        }
+        KeyCode::Char('H') => {
+            app.toggle_headless();
             preview::request_preview(app);
         }
         KeyCode::Char('v') => app.toggle_density(),
@@ -1294,7 +1342,7 @@ mod tests {
     use std::collections::HashSet;
 
     fn test_app() -> App {
-        let cache = sessy::text_cache::TextCache::open(std::path::Path::new("/does/not/exist"));
+        let cache = sessy::text_cache::TextCache::default();
         App::new(vec![], false, HashSet::new(), cache)
     }
 
@@ -1316,13 +1364,10 @@ mod tests {
                 duration_secs: 0,
                 timestamp: 100 - i as i64,
                 file_size: 0,
-                file_mtime: 0,
                 file_path: PathBuf::from(format!("/does/not/exist/{}.jsonl", id)),
                 cwd: String::new(),
                 message_count: 0,
                 tickets: vec![],
-                text_offset: 0,
-                text_len: 0,
                 name_lc: format!("session {}", id),
                 title_lc: String::new(),
                 project_lc: "p".into(),
@@ -1334,9 +1379,10 @@ mod tests {
                 changed_files_lc: String::new(),
                 prs: vec![],
                 recap: String::new(),
+                ..Default::default()
             })
             .collect();
-        let cache = sessy::text_cache::TextCache::open(Path::new("/does/not/exist"));
+        let cache = sessy::text_cache::TextCache::default();
         let mut app = App::new(sessions, false, HashSet::new(), cache);
         app.rebuild_view();
         app
@@ -1649,10 +1695,14 @@ mod tests {
     fn drawn_at(ids: &[&str], height: u16) -> App {
         let mut app = app_with(ids);
         app.mouse = true;
+        draw(&mut app, height);
+        app
+    }
+
+    fn draw(app: &mut App, height: u16) {
         let backend = ratatui::backend::TestBackend::new(140, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
-        app
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
     }
 
     fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
@@ -1745,6 +1795,23 @@ mod tests {
         click(&mut app, 10, b_row);
         click(&mut app, 10, b_row);
         assert_eq!(app.action, AppAction::Launch(1), "b, as drawn");
+    }
+
+    #[test]
+    fn two_clicks_with_a_new_list_between_them_are_not_a_double_click() {
+        let mut app = drawn(&["b", "c"]);
+        let y = app.list_rows.iter().find(|&&(_, v)| v == 1).unwrap().0;
+        click(&mut app, 10, y); // c
+        let mut newer = app.sessions[0].clone();
+        (newer.id, newer.file_path) = ("a".into(), "/tmp/a.jsonl".into());
+        let all = std::iter::once(newer).chain(app.sessions.clone()).collect();
+        app.replace_sessions(all, Default::default());
+        click(&mut app, 10, y);
+        assert_eq!(app.action, AppAction::None, "nothing is drawn there yet");
+        draw(&mut app, 30);
+        click(&mut app, 10, y); // now b
+        assert_eq!(app.action, AppAction::None);
+        assert_eq!(app.sessions[app.filtered_indices[app.selected]].id, "b");
     }
 
     #[test]

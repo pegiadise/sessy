@@ -5,8 +5,8 @@
 //! (`on:click`, `after:soon`) is searched as text, so nothing typed is lost;
 //! a known key with no value yet (`project:` mid-typing) is ignored.
 
+use crate::dates::{day_start, local_day, Date};
 use crate::session::SessionMeta;
-use chrono::{Local, NaiveDate, TimeZone};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
@@ -22,15 +22,23 @@ pub enum Filter {
     Open,
     /// Has a linked pull request (`is:pr`).
     HasPr,
+    /// Run without anyone at the keyboard (`is:headless`).
+    Headless,
     /// Last active at or after this Unix time.
     After(i64),
     /// Last active before this Unix time.
     Before(i64),
     /// Last active on this local day.
-    On(NaiveDate),
+    On(Date),
 }
 
 impl Filter {
+    /// Asks for sessions by what they are, headless ones too, whether or not
+    /// the list shows those otherwise.
+    pub fn includes_headless(&self) -> bool {
+        matches!(self, Filter::Headless | Filter::Open | Filter::Pinned)
+    }
+
     pub fn matches(&self, s: &SessionMeta, pinned: bool, open: bool) -> bool {
         match self {
             Filter::Project(v) => s.project_lc.contains(v.as_str()),
@@ -39,6 +47,7 @@ impl Filter {
             Filter::Pinned => pinned,
             Filter::Open => open,
             Filter::HasPr => !s.prs.is_empty(),
+            Filter::Headless => s.headless,
             Filter::After(t) => s.timestamp >= *t,
             Filter::Before(t) => s.timestamp < *t,
             Filter::On(day) => local_day(s.timestamp) == Some(*day),
@@ -121,6 +130,7 @@ fn classify(token: &str, now: i64) -> Token {
             "pinned" | "pin" => Some(Filter::Pinned),
             "open" | "live" => Some(Filter::Open),
             "pr" => Some(Filter::HasPr),
+            "headless" => Some(Filter::Headless),
             _ => None,
         },
         "after" | "since" => moment(&v, now).map(Filter::After),
@@ -141,35 +151,21 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn local_day(timestamp: i64) -> Option<NaiveDate> {
-    match Local.timestamp_opt(timestamp, 0) {
-        chrono::LocalResult::Single(dt) => Some(dt.date_naive()),
-        _ => None,
-    }
-}
-
 /// `today`, `yesterday` or `YYYY-MM-DD`, as a local day.
-fn day(v: &str, now: i64) -> Option<NaiveDate> {
+fn day(v: &str, now: i64) -> Option<Date> {
     let today = local_day(now)?;
     match v {
         "today" => Some(today),
-        "yesterday" => today.pred_opt(),
-        _ => NaiveDate::parse_from_str(v, "%Y-%m-%d").ok(),
+        "yesterday" => today.yesterday().ok(),
+        _ => Date::strptime("%Y-%m-%d", v).ok(),
     }
 }
 
-/// A point in time: a day (its local midnight) or a span back from `now`
+/// A point in time: a day (when it begins) or a span back from `now`
 /// (`1h`, `7d`, `2w`, `1m`, as `--recent` takes).
 fn moment(v: &str, now: i64) -> Option<i64> {
     if let Some(d) = day(v, now) {
-        // The day's first instant; where a DST change skips midnight, the
-        // first hour that exists.
-        return (0..3).find_map(|h| {
-            Local
-                .from_local_datetime(&d.and_hms_opt(h, 0, 0)?)
-                .earliest()
-                .map(|t| t.timestamp())
-        });
+        return day_start(d);
     }
     let secs = crate::index::parse_recent_filter(v)?;
     Some(now.saturating_sub(i64::try_from(secs).ok()?))
@@ -179,12 +175,8 @@ fn moment(v: &str, now: i64) -> Option<i64> {
 mod tests {
     use super::*;
 
-    fn at(y: i32, m: u32, d: u32, h: u32) -> i64 {
-        Local
-            .with_ymd_and_hms(y, m, d, h, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp()
+    fn at(year: i16, month: i8, day: i8, hour: i8) -> i64 {
+        crate::dates::at(year, month, day, hour, 0)
     }
 
     #[test]
@@ -230,7 +222,7 @@ mod tests {
         assert_eq!(
             q.filters,
             vec![
-                Filter::On(NaiveDate::from_ymd_opt(2026, 11, 11).unwrap()),
+                Filter::On(Date::constant(2026, 11, 11)),
                 Filter::Before(at(2026, 11, 1, 0)),
                 Filter::After(at(2026, 11, 12, 0)),
             ]
@@ -238,28 +230,39 @@ mod tests {
     }
 
     #[test]
+    fn dates_as_people_type_them() {
+        let now = at(2026, 11, 12, 15);
+        let jan_5 = Some(Date::constant(2026, 1, 5));
+        assert_eq!(day("2026-01-05", now), jan_5);
+        assert_eq!(day("2026-1-5", now), jan_5);
+        for text in ["2026-13-01", "2026-02-30", "2026-01", "01-05", "soon"] {
+            assert_eq!(day(text, now), None, "{}", text);
+        }
+    }
+
+    #[test]
     fn filters_match_sessions() {
-        let mut s: SessionMeta = serde_json::from_value(serde_json::json!({
-            "id": "a", "project": "Web", "branch": "feat/x", "name": "", "title": "",
-            "last_message": "", "duration_secs": 0, "timestamp": at(2026, 11, 10, 9),
-            "file_size": 0, "file_mtime": 0, "file_path": "/x.jsonl", "cwd": "",
-            "message_count": 0, "tickets": [], "text_offset": 0, "text_len": 0,
-            "name_lc": "", "title_lc": "", "project_lc": "web", "branch_lc": "feat/x",
-            "permission_mode": "", "cc_version": "", "skills": [], "changed_files": [],
-            "changed_files_lc": "src/auth.rs", "prs": [], "recap": ""
-        }))
-        .unwrap();
-        let day = NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
+        let mut s = SessionMeta {
+            timestamp: at(2026, 11, 10, 9),
+            project_lc: "web".into(),
+            branch_lc: "feat/x".into(),
+            changed_files_lc: "src/auth.rs".into(),
+            ..Default::default()
+        };
+        let day = Date::constant(2026, 11, 10);
         assert!(Filter::Project("we".into()).matches(&s, false, false));
         assert!(Filter::Branch("feat".into()).matches(&s, false, false));
         assert!(Filter::File("auth.rs".into()).matches(&s, false, false));
         assert!(Filter::On(day).matches(&s, false, false));
-        assert!(!Filter::On(day.succ_opt().unwrap()).matches(&s, false, false));
+        assert!(!Filter::On(day.tomorrow().unwrap()).matches(&s, false, false));
         assert!(Filter::After(at(2026, 11, 10, 0)).matches(&s, false, false));
         assert!(!Filter::Before(at(2026, 11, 10, 0)).matches(&s, false, false));
         assert!(Filter::Pinned.matches(&s, true, false));
         assert!(!Filter::Open.matches(&s, true, false));
         assert!(!Filter::HasPr.matches(&s, false, false));
+        assert!(!Filter::Headless.matches(&s, false, false));
+        s.headless = true;
+        assert!(Filter::Headless.matches(&s, false, false));
         s.prs = vec![crate::parser::PrLink {
             repo: "r".into(),
             number: 1,

@@ -202,19 +202,21 @@ fn needle(piece: &Piece) -> Option<(usize, usize)> {
     // Grow both ways in turn, so the hit stays near the middle.
     loop {
         let mut grew = false;
-        if let Some(&c) = before.peek() {
-            if verbatim(c) && to - from + c.len_utf8() <= MAX_NEEDLE {
-                from -= c.len_utf8();
-                before.next();
-                grew = true;
-            }
+        if let Some(&c) = before.peek()
+            && verbatim(c)
+            && to - from + c.len_utf8() <= MAX_NEEDLE
+        {
+            from -= c.len_utf8();
+            before.next();
+            grew = true;
         }
-        if let Some(&c) = after.peek() {
-            if verbatim(c) && to - from + c.len_utf8() <= MAX_NEEDLE {
-                to += c.len_utf8();
-                after.next();
-                grew = true;
-            }
+        if let Some(&c) = after.peek()
+            && verbatim(c)
+            && to - from + c.len_utf8() <= MAX_NEEDLE
+        {
+            to += c.len_utf8();
+            after.next();
+            grew = true;
         }
         if !grew {
             return Some((from, to));

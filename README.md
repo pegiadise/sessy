@@ -18,7 +18,7 @@ Then:
 cargo install sessy
 ```
 
-Requires Rust 1.86+.
+Requires Rust 1.88+.
 
 ## Usage
 
@@ -29,10 +29,11 @@ sessy --project X  # Only projects whose name contains X (searches all projects)
 sessy --recent 7d  # Only show last 7 days (supports: 1h, 7d, 2w, 1m)
 sessy --print      # Pick a session and print its ID to stdout
 sessy --mouse      # Mouse support (also config `mouse = true`)
+sessy --rebuild-index  # Read every session again, ignoring the cache
 sessy --purge      # Delete all sessions < 15 KB (subagents included) and
-                   # older than 2 days (pinned and open ones are kept; lists
-                   # the projects it affects and asks first; combines with
-                   # --project / --recent)
+                   # older than 2 days, headless runs too (pinned and open
+                   # ones are kept; lists the projects it affects and asks
+                   # first; combines with --project / --recent)
 ```
 
 "The current project" is the enclosing git checkout (or the launch directory outside a repo) and everything below it, so launching from `repo/src` still finds sessions started at `repo/`, and a worktree under `repo/.worktrees/` counts too.
@@ -52,8 +53,9 @@ Press `?` in the app for the full list.
 | `j` / `k` or `↑` / `↓` | Navigate sessions (wraps around; also `Ctrl+N` / `Ctrl+P`) |
 | `g` / `G` or `Home` / `End` | Jump to first / last |
 | `PgUp` / `PgDn` | Page (also `Ctrl+U` / `Ctrl+D`) |
-| `Enter` | Resume with `--dangerously-skip-permissions` (yolo mode; see `enter` in [Config](#config)) |
-| `l` | Resume with normal permissions |
+| `Enter` | Resume (with normal permissions; see `enter` in [Config](#config)) |
+| `l` | Resume with normal permissions, whatever `enter` says |
+| `L` | Resume with `--dangerously-skip-permissions` |
 | `F` | Resume as a fork (`--fork-session`: a new session ID, the original stays as it was; permissions follow `Enter`) |
 | `c` | Copy a ready-to-run `cd <dir> && claude --resume <id>` command (stays open) |
 | `p` | Print session ID to stdout and exit |
@@ -62,6 +64,7 @@ Press `?` in the app for the full list.
 | `s` | Cycle sort: date → size → duration → messages (while searching: relevance → date → …) |
 | `1` `2` `3` `4` | Filter by size: quick / medium / deep / massive (`0` clears) |
 | `a` | Toggle scope: current project ↔ all projects |
+| `H` | Show / hide [headless runs](#headless-runs) |
 | `b` | Pin / unpin (pinned sessions sort to the top) |
 | `r` | Rename — writes the same entry as Claude Code's `/rename`, so `claude --resume` shows it too |
 | `o` | Open the pull request linked to the session |
@@ -97,6 +100,7 @@ Filters narrow the list and combine with search words: `auth bug project:web is:
 | `file:auth.rs` | that changed a file whose path contains `auth.rs` |
 | `is:open` | open in a running Claude Code right now |
 | `is:pinned` / `is:pr` | pinned / with a linked pull request |
+| `is:headless` | run by a script, not a person (see [Headless runs](#headless-runs)) |
 | `after:7d` (or `since:`) | active in the last 7 days (`h`, `d`, `w`, `m`), or since a date: `after:2026-10-01`, `after:today` |
 | `before:2w` | last active before then (same forms) |
 | `on:yesterday` | last active that day (`today`, `yesterday`, `2026-11-10`) |
@@ -113,7 +117,7 @@ With only filters (no words), the list keeps its date/size/… sort.
 | `[` / `]` | Previous / next message you wrote |
 | `/` | Search within the conversation; `Enter` keeps the matches, `n` / `N` jump between them |
 | `n` / `N` | While a session search is active: next / previous hit of its words |
-| `Enter` / `l` / `F` / `p` | Resume, fork or print, as in the list (while a find is active, `Enter` goes to the next hit instead) |
+| `Enter` / `l` / `L` / `F` / `p` | Resume, fork or print, as in the list (while a find is active, `Enter` goes to the next hit instead) |
 | `T` / `f` | Tool activity / changed files |
 | `Tab` / `←` / `Esc` | Back to the list (`Esc` first clears an active search) |
 
@@ -138,6 +142,10 @@ Press `v` for compact rows (one line per session, about four times as many on sc
 Terminals narrower than 100 columns show one pane at a time, full width; `Tab` switches between the list and the preview. `z` does the same at any width.
 
 The session name prefers an explicit `/rename` value, falling back to Claude Code's AI-generated title or the session slug. Messages count what you typed, including prompts sent while Claude was still working: slash commands with arguments and messages with pasted images count; tool results, compaction summaries, background-task notifications and messages from other sessions don't. Renaming a session that's open in Claude Code may not last (Claude Code can write its own name back); `/rename` there does.
+
+### Headless runs
+
+Sessions nobody sat at (`claude -p`, the Agent SDK) are left out of the list, so scripts don't bury your own work. The list's title says how many there are; `H` shows them, `is:headless` lists only them, and `headless = "show"` in the config always shows them. A pinned one stays in the list, and so does one you've since resumed in a terminal.
 
 ### Size Categories
 
@@ -175,14 +183,15 @@ Optional config at `~/.config/sessy/config.toml` (or `$XDG_CONFIG_HOME/sessy/con
 scope = "current"          # "current" (this project) or "all" (every project)
 sort = "date"              # date | size | duration | messages
 show_tool_activity = false # start with tool-use lines shown in the preview
-enter = "yolo"             # "yolo" (--dangerously-skip-permissions) or "safe"; anything else is safe
+enter = "safe"             # "safe" (normal permissions) or "yolo" (--dangerously-skip-permissions)
+headless = "hide"          # "hide" or "show" sessions run by scripts (claude -p, the Agent SDK)
 density = "comfortable"    # "comfortable" (three lines per session) or "compact" (one)
 mouse = false              # wheel scrolls, click selects, double-click resumes
 ```
 
 Mouse support is off by default because capturing the mouse stops the terminal's own text selection (most terminals still select with `Shift` or `Option` held). With it on, the wheel moves through the list or scrolls the pane under the pointer, a click selects a session, focuses a pane or picks a timeline day, and a double-click resumes (asking first for a session that's open elsewhere).
 
-A missing file means defaults. A value of the wrong type (`mouse = "yes"`) is named in the status bar at startup and only that key falls back to its default; a file that isn't valid TOML, or can't be read, falls back to defaults with the safe `enter` (it may have said `safe`), and the error is shown. Keys and values sessy doesn't know are named there too. `--all` and `--project` override `scope`. Launched in a directory with no sessions of its own, sessy shows all projects.
+A missing file means defaults. A value of the wrong type (`mouse = "yes"`) is named in the status bar at startup and only that key falls back to its default; a file that isn't valid TOML, or can't be read, falls back to defaults, and the error is shown. Keys and values sessy doesn't know are named there too. `--all` and `--project` override `scope`. Launched in a directory with no sessions of its own, sessy shows all projects.
 
 ## Delete and undo
 
@@ -190,16 +199,23 @@ A missing file means defaults. A value of the wrong type (`mouse = "yes"`) is na
 
 ## Performance
 
-- **Warm start** (cached index): ~10 ms with nothing changed. A session that has only grown since (one in use) is read on from where it was left, not again from the start, so even a session of hundreds of MB costs milliseconds
-- **Cold start** (first run, or after an upgrade that changes the index): a few seconds for a few thousand files (subagent transcripts included), with a progress line while it indexes
-- Incremental index updates — only changed files are re-scanned, and only their text is appended to the search cache; it's compacted when more than half of it is stale
-- Parallel scanning with rayon; the preview renders only the rows on screen, so huge sessions stay smooth
+Measured on an Apple silicon Mac with 990 sessions and 2,300 subagent transcripts, 10 GB in all:
+
+- **Every start** lists the sessions of the last run in about 0.1 s. What's new since is read in the background, and the list fills in as it comes (its title shows how far that is)
+- **A day's work** (866 MB of new transcripts) takes 0.7 s to read in the background
+- **First run** (or after an upgrade that changes the index): the first sessions show within a second or two, newest first; all 10 GB take about 10 s. Quit before that and the next start goes on from there
+- A transcript that has only grown is read on from where it was left, each subagent's on its own, and big ones are read by several threads
+- The preview renders only the rows on screen, so huge sessions stay smooth
 
 ## How It Works
 
-Reads JSONL session files from `~/.claude/projects/`. A single-pass scanner extracts per-session metadata — title, branch, slug, cwd, custom and AI titles, permission mode, skills, changed files, linked PRs, recap, tickets, message count, the "left off" message, and the full conversation text used for search (user + assistant messages, thinking, tool inputs and outputs; not the system prompt and tool listings Claude Code also logs) — into a cached index (`~/.cache/sessy/index.bin`), with the searchable text stored in an mmap'd companion (`~/.cache/sessy/text.bin`). Subagent transcripts (`<session>/subagents/`) are indexed with their session, after its own text, each marked with the task it was given. Where each session's scan stopped is kept in `resume.bin`, so a grown session is read on from there. Full conversations are only parsed when you open a preview. The search text is folded (lowercased, accents dropped); a match line looks its piece up in the transcript, in the background, to show it as written. "Last active" is the session's last timestamped entry, not the file's modification time (Claude Code appends bookkeeping long after a conversation ends).
+Reads JSONL session files from `~/.claude/projects/`. A single-pass scanner extracts per-session metadata (title, branch, slug, cwd, custom and AI titles, permission mode, skills, changed files, linked PRs, recap, tickets, message count, the "left off" message) and the conversation text used for search (user and assistant messages, thinking, tool inputs and outputs, and what subagents did; not the system prompt and tool listings Claude Code also logs).
 
-Bookmarks are persisted at `~/.cache/sessy/bookmarks.json`. On macOS the cache folder is `~/Library/Caches/sessy/`.
+Both are cached in `~/.cache/sessy/` (`~/Library/Caches/sessy/` on macOS): the metadata in `sessions.bin`, along with how far each transcript was read, and the text in `search-<id>.bin`, which is memory-mapped. Only you can read these files. When a transcript is deleted, by sessy or by Claude Code's own cleanup, its text is wiped from the cache at the next start.
+
+Full conversations are only parsed when you open a preview. The search text is folded (lowercased, accents dropped); a match line looks its piece up in the transcript, in the background, to show it as written. "Last active" is the session's last timestamped entry, not the file's modification time (Claude Code appends bookkeeping long after a conversation ends).
+
+Pins are kept in `bookmarks.json` in the same folder.
 
 Live sessions come from the files Claude Code keeps for each running process in `~/.claude/sessions/`.
 

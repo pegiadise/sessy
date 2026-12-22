@@ -1,4 +1,5 @@
 use crate::as_written::Piece;
+use crate::dates::{self, Date};
 use crate::input::TextInput;
 use crate::parser::Speaker;
 use crate::session::SessionMeta;
@@ -109,8 +110,8 @@ pub struct Snippet {
     /// The hit is in a changed file's path rather than the conversation.
     pub in_file: bool,
     /// The hit is in a subagent's transcript: what it was asked to do, and
-    /// its transcript (`None` when it can't be told apart).
-    pub subagent: Option<(String, Option<PathBuf>)>,
+    /// its transcript.
+    pub subagent: Option<(String, PathBuf)>,
     /// The places shown: one when the search words occur together, up to
     /// `MAX_SNIPPET_PARTS` when they're far apart.
     pub parts: Vec<SnippetPart>,
@@ -253,6 +254,22 @@ pub struct App {
     /// Sort applied to search results; `None` keeps relevance order.
     pub search_sort: Option<SortMode>,
     pub size_filter: Option<&'static str>,
+    /// List the sessions run without anyone at the keyboard too (`H`).
+    pub show_headless: bool,
+    /// How many of those the current view leaves out.
+    pub hidden_headless: usize,
+    /// How much of the index is read, in percent, while it's being brought
+    /// up to date in the background.
+    pub indexing: Option<u64>,
+    /// A key was pressed or the mouse used: from then on the selection stays
+    /// on its session when the list fills up under it.
+    pub touched: bool,
+    /// Renamed here, by transcript, and put back from the trash: what an
+    /// index read before that doesn't know.
+    renamed: HashMap<PathBuf, String>,
+    restored: HashSet<PathBuf>,
+    /// Deleted here, by transcript.
+    deleted: HashSet<PathBuf>,
     pub bookmarks: HashSet<String>,
     /// Where bookmark changes are saved; `None` keeps them in memory (tests).
     pub bookmarks_file: Option<PathBuf>,
@@ -317,11 +334,11 @@ pub struct App {
         mpsc::Receiver<crate::as_written::Found>,
     )>,
     /// The timeline's selected day (`None`: today).
-    pub timeline_day: Option<chrono::NaiveDate>,
+    pub timeline_day: Option<Date>,
     /// First day the timeline shows (set by the renderer each frame).
-    pub timeline_start: Option<chrono::NaiveDate>,
+    pub timeline_start: Option<Date>,
     /// Where each timeline day was drawn, for mouse clicks: (x, y, day).
-    pub timeline_cells: Vec<(u16, u16, chrono::NaiveDate)>,
+    pub timeline_cells: Vec<(u16, u16, Date)>,
     /// Mouse support is on (config `mouse`, `--mouse`).
     pub mouse: bool,
     /// Where the panes were drawn last frame (empty when not shown), and
@@ -332,6 +349,8 @@ pub struct App {
     pub preview_area: ratatui::layout::Rect,
     /// The last click on a list row, to spot a double-click.
     pub last_click: Option<(Instant, usize)>,
+    /// Every project is shown because this directory had no sessions.
+    widened: bool,
 }
 
 impl App {
@@ -372,6 +391,13 @@ impl App {
             sort_mode: SortMode::Date,
             search_sort: None,
             size_filter: None,
+            show_headless: false,
+            hidden_headless: 0,
+            indexing: None,
+            touched: false,
+            renamed: HashMap::new(),
+            restored: HashSet::new(),
+            deleted: HashSet::new(),
             bookmarks,
             bookmarks_file: None,
             text_cache,
@@ -414,6 +440,7 @@ impl App {
             list_rows: Vec::new(),
             preview_area: Default::default(),
             last_click: None,
+            widened: false,
         }
     }
 
@@ -462,17 +489,19 @@ impl App {
             .and_then(|&idx| self.sessions.get(idx))
     }
 
-    fn selected_id(&self) -> Option<String> {
-        self.selected_session().map(|s| s.id.clone())
+    /// The selected session's transcript, which tells it from every other
+    /// one (IDs repeat when a project folder is copied).
+    fn selected_path(&self) -> Option<PathBuf> {
+        self.selected_session().map(|s| s.file_path.clone())
     }
 
-    /// Put the selection back on session `id` after the view was rebuilt, or
-    /// on the first row when it's no longer visible.
-    fn reselect(&mut self, id: Option<String>) {
-        let pos = id.and_then(|id| {
+    /// Put the selection back on a session after the view was rebuilt, or on
+    /// the first row when it's no longer visible.
+    fn reselect(&mut self, path: Option<PathBuf>) {
+        let pos = path.and_then(|path| {
             self.filtered_indices
                 .iter()
-                .position(|&i| self.sessions[i].id == id)
+                .position(|&i| self.sessions[i].file_path == path)
         });
         match pos {
             Some(p) => self.selected = p,
@@ -616,9 +645,11 @@ impl App {
     /// directory they started in; without one, fall back to the encoded
     /// project-dir name Claude Code stores the file under.
     pub fn in_scope(&self, s: &SessionMeta) -> bool {
-        if self.scope == Scope::All {
-            return true;
-        }
+        self.scope == Scope::All || self.in_project(s)
+    }
+
+    /// Of the project sessy was started in.
+    fn in_project(&self, s: &SessionMeta) -> bool {
         let Some(root) = &self.scope_root else {
             return true;
         };
@@ -643,9 +674,46 @@ impl App {
     /// Rebuild the view but keep the selected session selected when it's
     /// still visible.
     fn rebuild_view_keep_selection(&mut self) {
-        let id = self.selected_id();
+        let path = self.selected_path();
         self.recompute_view();
-        self.reselect(id);
+        self.reselect(path);
+    }
+
+    /// The index has moved on: list these sessions instead. What was done to
+    /// them here since they were read (deletes, renames) stays done. Not
+    /// while `view_frozen`.
+    pub fn replace_sessions(&mut self, mut sessions: Vec<SessionMeta>, text: TextCache) {
+        for s in &mut sessions {
+            if let Some(name) = self.renamed.get(&s.file_path) {
+                s.name_lc = crate::fold::fold(name);
+                s.name = name.clone();
+            }
+        }
+        // Deleted ones only wait for an undo, with their text where it is now.
+        let (deleted, mut sessions): (Vec<_>, Vec<_>) =
+            sessions.into_iter().partition(|s| self.deleted.contains(&s.file_path));
+        for undo in &mut self.undo_stack {
+            let now = deleted.iter().find(|s| s.file_path == undo.meta.file_path);
+            undo.meta = now.cloned().unwrap_or_else(|| without_text(undo.meta.clone()));
+        }
+        // Back from the trash after the index had looked: still there.
+        for path in &self.restored {
+            if let (false, Some(s)) = (
+                sessions.iter().any(|s| s.file_path == *path),
+                self.sessions.iter().find(|s| s.file_path == *path),
+            ) {
+                sessions.push(without_text(s.clone()));
+            }
+        }
+        let selected = self.selected_path().filter(|_| self.touched);
+        // Indexes into the list as it was. (A second click now may well land
+        // on another session's row.)
+        self.last_click = None;
+        self.list_rows.clear();
+        self.sessions = sessions;
+        self.text_cache = text;
+        self.recompute_view();
+        self.reselect(selected);
     }
 
     fn recompute_view(&mut self) {
@@ -655,6 +723,7 @@ impl App {
         self.apply_search_inner();
         self.apply_scope_filter();
         self.apply_size_filter();
+        self.apply_headless_filter();
         self.apply_sort();
     }
 
@@ -666,14 +735,49 @@ impl App {
         self.filtered_indices.retain(|&i| keep[i]);
     }
 
+    /// Leave out the sessions scripts ran, unless they're asked for (`H`, or
+    /// a filter that says which) or pinned.
+    fn apply_headless_filter(&mut self) {
+        self.hidden_headless = 0;
+        if self.query().filters.iter().any(|f| f.includes_headless()) {
+            return;
+        }
+        let keep: Vec<bool> = self.sessions.iter().map(|s| !self.is_hidden_headless(s)).collect();
+        let before = self.filtered_indices.len();
+        self.filtered_indices.retain(|&i| keep[i]);
+        self.hidden_headless = before - self.filtered_indices.len();
+    }
+
+    /// A script's session that's only listed with `H`.
+    pub fn is_hidden_headless(&self, s: &SessionMeta) -> bool {
+        s.headless && !self.show_headless && !self.bookmarks.contains(&s.id)
+    }
+
+    /// The sessions there are to list, before scope, search and filters.
+    pub fn listable_count(&self) -> usize {
+        self.sessions.iter().filter(|s| !self.is_hidden_headless(s)).count()
+    }
+
+    pub fn toggle_headless(&mut self) {
+        self.show_headless = !self.show_headless;
+        self.rebuild_view_keep_selection();
+        self.set_status(if self.show_headless {
+            "Headless runs (claude -p, SDK) shown".to_string()
+        } else {
+            "Headless runs (claude -p, SDK) hidden".to_string()
+        });
+    }
+
+    fn scope_is_empty(&self) -> bool {
+        !self.sessions.iter().any(|s| self.in_project(s) && !self.is_hidden_headless(s))
+    }
+
     /// Launched somewhere without sessions of its own (a new repo, /tmp): an
     /// empty list helps nobody, so show every project instead.
     pub fn widen_scope_if_empty(&mut self) {
-        if self.scope == Scope::Current
-            && self.filtered_indices.is_empty()
-            && !self.sessions.is_empty()
-        {
+        if self.scope == Scope::Current && self.scope_is_empty() && !self.sessions.is_empty() {
             self.scope = Scope::All;
+            self.widened = true;
             self.rebuild_view();
             self.set_status(
                 "No sessions for this directory yet — showing all projects (a toggles)"
@@ -682,7 +786,19 @@ impl App {
         }
     }
 
+    /// The index has found sessions of this directory after all: back to
+    /// those, unless someone is using the list as it is.
+    pub fn undo_widening(&mut self) {
+        if self.widened && !self.touched && !self.scope_is_empty() {
+            self.widened = false;
+            self.scope = Scope::Current;
+            self.status_message = None;
+            self.rebuild_view();
+        }
+    }
+
     pub fn toggle_scope(&mut self) {
+        self.widened = false;
         self.scope = match self.scope {
             Scope::Current => Scope::All,
             Scope::All => Scope::Current,
@@ -806,24 +922,23 @@ impl App {
                         true
                     } else {
                         // The session's own conversation, then its
-                        // subagents' (after the first mark; worth less).
-                        let slice = text_cache.slice(s.text_offset, s.text_len);
-                        match finder.find(slice) {
-                            Some(pos) if memchr::memchr(crate::subagents::MARK, &slice[..pos]).is_none() => {
-                                score += 100;
-                                true
-                            }
-                            Some(_) => {
-                                score += 40;
-                                true
-                            }
-                            None => false,
+                        // subagents' (worth less).
+                        let has = |text: &[u8]| finder.find(text).is_some();
+                        if s.text.iter().any(|&t| has(text_cache.slice(t))) {
+                            score += 100;
+                            true
+                        } else if in_subagents(s, text_cache, &has) {
+                            score += 40;
+                            true
+                        } else {
+                            false
                         }
                     };
                     if !hit {
                         return None;
                     }
                 }
+                let whole = |text: &[u8]| contains_whole_words(text, &phrase_finder);
                 let exact = ticket_hit
                     || [
                         &s.name_lc,
@@ -833,11 +948,9 @@ impl App {
                         &s.changed_files_lc,
                     ]
                     .iter()
-                    .any(|field| contains_whole_words(field.as_bytes(), &phrase_finder))
-                    || contains_whole_words(
-                        text_cache.slice(s.text_offset, s.text_len),
-                        &phrase_finder,
-                    );
+                    .any(|field| whole(field.as_bytes()))
+                    || s.text.iter().any(|&t| whole(text_cache.slice(t)))
+                    || in_subagents(s, text_cache, &whole);
                 Some((i, score, exact))
             })
             .collect();
@@ -972,7 +1085,7 @@ impl App {
     }
 
     pub fn toggle_bookmark(&mut self) {
-        let Some(id) = self.selected_id() else {
+        let Some(id) = self.selected_session().map(|s| s.id.clone()) else {
             return;
         };
         let pinned = !self.bookmarks.contains(&id);
@@ -1066,6 +1179,7 @@ impl App {
                 let session = &mut self.sessions[real];
                 session.name_lc = crate::fold::fold(&name);
                 session.name = name.clone();
+                self.renamed.insert(session.file_path.clone(), name.clone());
                 // Claude Code rewrites the title it has in memory after its
                 // turns, so a rename from outside may not last.
                 self.set_status(if open {
@@ -1079,23 +1193,23 @@ impl App {
     }
 
     /// The timeline's selected day.
-    pub fn timeline_selected(&self) -> chrono::NaiveDate {
+    pub fn timeline_selected(&self) -> Date {
         self.timeline_day
-            .unwrap_or_else(|| chrono::Local::now().date_naive())
+            .unwrap_or_else(dates::today)
     }
 
     /// Move the timeline cursor by `days`, staying between the first day
     /// shown and today.
     pub fn timeline_move(&mut self, days: i64) {
-        let today = chrono::Local::now().date_naive();
-        let mut day = self.timeline_selected() + chrono::Duration::days(days);
+        let today = dates::today();
+        let mut day = dates::add_days(self.timeline_selected(), days);
         if day > today {
             day = today;
         }
-        if let Some(start) = self.timeline_start {
-            if day < start {
-                day = start;
-            }
+        if let Some(start) = self.timeline_start
+            && day < start
+        {
+            day = start;
         }
         self.timeline_day = Some(day);
     }
@@ -1112,7 +1226,7 @@ impl App {
             .filter(|t| !crate::query::is_date_filter(t))
             .map(String::from)
             .collect();
-        query.push(format!("on:{}", day.format("%Y-%m-%d")));
+        query.push(format!("on:{}", day));
         self.search_query = TextInput::from(query.join(" ").as_str());
         self.view_mode = ViewMode::Normal;
         self.focus = Focus::List;
@@ -1329,10 +1443,10 @@ impl App {
     /// Keep the layout just computed with the cached lines it's for.
     fn remember_preview_layout(&mut self) {
         let width = self.preview_body_width();
-        if let Some(c) = self.preview_cache.get_mut(&self.preview_session_id) {
-            if Arc::ptr_eq(&c.lines, &self.preview_lines) {
-                c.layout = Some((width, self.preview_line_offsets.clone(), self.preview_total_rows));
-            }
+        if let Some(c) = self.preview_cache.get_mut(&self.preview_session_id)
+            && Arc::ptr_eq(&c.lines, &self.preview_lines)
+        {
+            c.layout = Some((width, self.preview_line_offsets.clone(), self.preview_total_rows));
         }
     }
 
@@ -1600,6 +1714,8 @@ impl App {
                 std::fs::remove_dir_all(&companion_dir).ok();
             }
         }
+        self.restored.remove(&path);
+        self.deleted.insert(path);
         let undoable = slot.is_some();
         let pinned = self.bookmarks.contains(&id);
         let meta = self.sessions.remove(real_idx);
@@ -1656,6 +1772,9 @@ impl App {
             self.undo_stack.insert(0, deleted);
             return;
         }
+        let path = deleted.meta.file_path.clone();
+        self.deleted.remove(&path);
+        self.restored.insert(path.clone());
         let id = deleted.meta.id.clone();
         let name = deleted.meta.display_name().to_string();
         if deleted.pinned {
@@ -1666,7 +1785,7 @@ impl App {
         self.sessions.push(deleted.meta);
         self.view_mode = ViewMode::Normal;
         self.recompute_view();
-        self.reselect(Some(id));
+        self.reselect(Some(path));
         self.set_status(format!("Restored \"{}\"", name));
     }
 
@@ -1694,10 +1813,10 @@ impl App {
         {
             // A subagent's text is in its own transcript.
             let path = match &snip.subagent {
-                None => Some(s.file_path.clone()),
+                None => s.file_path.clone(),
                 Some((_, path)) => path.clone(),
             };
-            if let (false, Some(path)) = (snip.in_file, path) {
+            if !snip.in_file {
                 let generation = self.snippet_generation.load(Ordering::Relaxed);
                 for (part, p) in snip.parts.iter().enumerate() {
                     let _ = tx.send(crate::as_written::Request {
@@ -1768,8 +1887,7 @@ impl App {
             s.branch_lc.as_str(),
         ]
         .join("\n");
-        let text = self.text_cache.slice(s.text_offset, s.text_len);
-        let split = crate::subagents::split(text);
+        let text = self.text_cache.slices(&s.text);
         // The best placing first, wherever it is: the session's own
         // conversation, then its changed files' paths, then its subagents'
         // work. (Words apart in the conversation lose to the whole phrase in
@@ -1780,43 +1898,38 @@ impl App {
             &[Together::Phrase]
         };
         for &together in levels {
-            if let Some(parts) = text_snippet_parts(&text[..split], phrase, &words, &shown, together) {
+            if let Some(parts) = text_snippet_parts(&text, phrase, &words, &shown, together) {
                 return Some(Snippet { in_file: false, subagent: None, parts });
             }
-            if together == *levels.last().unwrap_or(&Together::Apart) {
-                if let Some(snippet) = self.file_snippet(s, &words, &shown) {
-                    return Some(snippet);
-                }
+            if together == *levels.last().unwrap_or(&Together::Apart)
+                && let Some(snippet) = self.file_snippet(s, &words, &shown)
+            {
+                return Some(snippet);
             }
-            let sub = &text[split..];
-            if let Some(snippet) = self.subagent_snippet(s, sub, phrase, &words, &shown, together) {
+            if let Some(snippet) = self.subagent_snippet(s, phrase, &words, &shown, together) {
                 return Some(snippet);
             }
         }
         None
     }
 
-    /// Where the words are in the session's subagents' text (`sub`): the
-    /// first subagent with them.
+    /// Where the words are in the session's subagents' text: the first
+    /// subagent with them.
     fn subagent_snippet(
         &self,
         s: &SessionMeta,
-        sub: &[u8],
         phrase: &str,
         words: &[&str],
         shown: &str,
         together: Together,
     ) -> Option<Snippet> {
-        let subagents = crate::subagents::parts(sub);
-        subagents.iter().enumerate().find_map(|(i, (description, range))| {
-            let parts = text_snippet_parts(&sub[range.clone()], phrase, words, shown, together)?;
-            // Descriptions can repeat: which one of those it is.
-            let nth = subagents[..i].iter().filter(|(d, _)| d == description).count();
-            let found = crate::subagents::find(&s.file_path, description, nth);
-            let label = found.as_ref().map_or_else(|| description.clone(), |(_, d)| d.clone());
+        s.subagents.iter().find_map(|sub| {
+            let text = self.text_cache.slices(&sub.text);
+            let parts = text_snippet_parts(&text, phrase, words, shown, together)?;
+            let transcript = crate::subagents::dir(&s.file_path).join(&sub.name);
             Some(Snippet {
                 in_file: false,
-                subagent: Some((label, found.map(|(path, _)| path))),
+                subagent: Some((sub.description.clone(), transcript)),
                 parts,
             })
         })
@@ -1927,10 +2040,10 @@ impl App {
 
     fn clear_search(&mut self) {
         self.search_query.clear();
-        let id = self.selected_id();
+        let path = self.selected_path();
         self.apply_search();
         // Leaving a search keeps the session you were on, in its browse position.
-        self.reselect(id);
+        self.reselect(path);
         // Still previewing it: its search hits are no longer hits.
         if self.selected_session().is_some_and(|s| s.id == self.preview_session_id) {
             self.refresh_preview_matches(false);
@@ -1974,6 +2087,21 @@ impl App {
     }
 }
 
+/// Whether `has` is true of what any of the session's subagents did, or was
+/// asked to do.
+fn in_subagents(s: &SessionMeta, text: &TextCache, has: &dyn Fn(&[u8]) -> bool) -> bool {
+    s.subagents.iter().any(|sub| {
+        has(sub.description_lc.as_bytes()) || sub.text.iter().any(|&t| has(text.slice(t)))
+    })
+}
+
+/// `s` with its search text unknown (until the next index has it).
+fn without_text(mut s: SessionMeta) -> SessionMeta {
+    s.text.clear();
+    s.subagents.clear();
+    s
+}
+
 /// Shell command that resumes `session`, prefixed with a `cd` into its
 /// directory when that differs from `here` (Claude Code looks sessions up by
 /// the directory it's started in).
@@ -2010,12 +2138,15 @@ enum Together {
     Apart,
 }
 
-/// The places in a session's search text (`text`) to show for the search
-/// words, if they're placed there as `together` says (for `Apart`, the
-/// first hit of each, the words the row doesn't already show (`shown`)
-/// first). `None` when not.
+/// A place in a text that's in several pieces: which one, and the byte in it.
+type Place = (usize, usize);
+
+/// The places in a transcript's search text (`text`, in pieces of whole
+/// lines) to show for the search words, if they're placed there as
+/// `together` says (for `Apart`, the first hit of each, the words the row
+/// doesn't already show (`shown`) first). `None` when not.
 fn text_snippet_parts(
-    text: &[u8],
+    text: &[&[u8]],
     phrase: &str,
     words: &[&str],
     shown: &str,
@@ -2023,28 +2154,36 @@ fn text_snippet_parts(
 ) -> Option<Vec<SnippetPart>> {
     /// How close (in bytes) words must be to count as together.
     const NEAR: usize = 60;
+    let total: usize = text.iter().map(|t| t.len()).sum();
+    let part = |(piece, start): Place, end: usize| {
+        let before: usize = text[..piece].iter().map(|t| t.len()).sum();
+        let at = (before + start) as f64 / total.max(1) as f64;
+        snippet_part(text[piece], start, end, at)
+    };
     if together == Together::Phrase {
-        let pos = find_preferring_whole_words(text, phrase)?;
-        return Some(vec![snippet_part(text, pos, pos + phrase.len())]);
+        let place = find_preferring_whole_words(text, phrase)?;
+        return Some(vec![part(place, place.1 + phrase.len())]);
     }
-    let found: Vec<(&str, usize)> = words
+    let found: Vec<(&str, Place)> = words
         .iter()
-        .filter_map(|w| find_preferring_whole_words(text, w).map(|pos| (*w, pos)))
+        .filter_map(|w| find_preferring_whole_words(text, w).map(|place| (*w, place)))
         .collect();
     if together == Together::Near {
         let present: Vec<&str> = found.iter().map(|(w, _)| *w).collect();
         if present.len() < 2 {
             return None;
         }
-        let (start, end) = find_cluster(text, &present, NEAR)?;
-        return Some(vec![snippet_part(text, start, end)]);
+        return text.iter().enumerate().find_map(|(piece, t)| {
+            let (start, end) = find_cluster(t, &present, NEAR)?;
+            Some(vec![part((piece, start), end)])
+        });
     }
     match found.as_slice() {
         [] => return None,
-        [(word, pos)] => return Some(vec![snippet_part(text, *pos, pos + word.len())]),
+        [(word, place)] => return Some(vec![part(*place, place.1 + word.len())]),
         _ => {}
     }
-    let mut picked: Vec<(&str, usize)> = found
+    let mut picked: Vec<(&str, Place)> = found
         .iter()
         .filter(|(w, _)| !shown.contains(*w))
         .copied()
@@ -2053,28 +2192,31 @@ fn text_snippet_parts(
         picked = found;
     }
     picked.truncate(MAX_SNIPPET_PARTS);
-    picked.sort_by_key(|&(_, pos)| pos);
+    picked.sort_by_key(|&(_, place)| place);
     Some(
         picked
             .into_iter()
-            .map(|(w, pos)| snippet_part(text, pos, pos + w.len()))
+            .map(|(w, place)| part(place, place.1 + w.len()))
             .collect(),
     )
 }
 
 /// The first occurrence of `needle` as whole words (see
 /// `contains_whole_words`), or else its first occurrence at all.
-fn find_preferring_whole_words(text: &[u8], needle: &str) -> Option<usize> {
+fn find_preferring_whole_words(text: &[&[u8]], needle: &str) -> Option<Place> {
     /// Occurrences checked for a whole-word one before settling.
     const LOOK: usize = 500;
     let finder = memchr::memmem::Finder::new(needle.as_bytes());
-    let first = finder.find(text)?;
-    let whole = finder
-        .find_iter(&text[first..])
+    let mut first = None;
+    text.iter()
+        .enumerate()
+        .flat_map(|(piece, t)| finder.find_iter(t).map(move |at| (piece, at)))
         .take(LOOK)
-        .map(|i| first + i)
-        .find(|&i| is_whole_word_at(text, i, needle.len()));
-    Some(whole.unwrap_or(first))
+        .inspect(|&place| {
+            first.get_or_insert(place);
+        })
+        .find(|&(piece, at)| is_whole_word_at(text[piece], at, needle.len()))
+        .or(first)
 }
 
 /// Whether `text[pos..pos + len]` isn't glued to a word char on either side
@@ -2119,7 +2261,8 @@ fn find_cluster(text: &[u8], words: &[&str], near: usize) -> Option<(usize, usiz
 
 /// The search-text line around `text[start..end]` (a hit, or several close
 /// together), cut to a few hundred bytes either side, cleaned for display.
-fn snippet_part(text: &[u8], start: usize, end: usize) -> SnippetPart {
+/// `at` is how far into the whole text that is.
+fn snippet_part(text: &[u8], start: usize, end: usize, at: f64) -> SnippetPart {
     const REACH: usize = 240;
     let floor = start.saturating_sub(REACH);
     let mut from = memchr::memrchr(b'\n', &text[floor..start]).map_or(floor, |i| floor + i + 1);
@@ -2147,7 +2290,7 @@ fn snippet_part(text: &[u8], start: usize, end: usize) -> SnippetPart {
             }
         }
     };
-    SnippetPart::new(piece, start as f64 / text.len().max(1) as f64, false)
+    SnippetPart::new(piece, at, false)
 }
 
 /// `s` with each run of whitespace (code indentation, tables) as one space.
@@ -2231,7 +2374,8 @@ fn starts_at_word_boundary(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod search_tests {
     use super::*;
-    use crate::text_cache::TextCache;
+    use crate::session::SubagentText;
+    use crate::text_cache::{Span, TextCache};
 
     fn make_session(
         id: &str,
@@ -2251,13 +2395,10 @@ mod search_tests {
             duration_secs: 0,
             timestamp: 0,
             file_size: 0,
-            file_mtime: 0,
             file_path: PathBuf::from(format!("/tmp/{}.jsonl", id)),
             cwd: String::new(),
             message_count: 0,
             tickets: tickets.into_iter().map(String::from).collect(),
-            text_offset: 0,
-            text_len: 0,
             name_lc: name.to_lowercase(),
             title_lc: title.to_lowercase(),
             project_lc: project.to_lowercase(),
@@ -2269,11 +2410,12 @@ mod search_tests {
             changed_files_lc: String::new(),
             prs: vec![],
             recap: String::new(),
+            ..Default::default()
         }
     }
 
     fn empty_cache() -> TextCache {
-        TextCache::open(std::path::Path::new("/does/not/exist"))
+        TextCache::default()
     }
 
     #[test]
@@ -3127,7 +3269,7 @@ mod search_tests {
     fn searched(text: &str, name: &str, query: &str) -> (tempfile::TempDir, App) {
         let (dir, cache) = cache_with(text);
         let mut s = make_session("a", name, "fix the box", "p", "main", vec![]);
-        s.text_len = text.len() as u32;
+        s.text = vec![Span { offset: 0, len: text.len() as u64 }];
         let mut app = App::new(vec![s], false, HashSet::new(), cache);
         app.search_query = query.into();
         app.apply_search();
@@ -3239,7 +3381,7 @@ mod search_tests {
         let (_dir, cache) = cache_with(&text);
         let mut s = make_session("a", "Οδηγός", "", "p", "main", vec![]);
         s.name_lc = crate::fold::fold("Οδηγός");
-        s.text_len = text.len() as u32;
+        s.text = vec![Span { offset: 0, len: text.len() as u64 }];
         let mut app = App::new(vec![s], false, HashSet::new(), cache);
         for query in ["οδο πανεπιστημιου", "ΟΔΌ", "cafe", "CAFÉ", "οδηγος"] {
             app.search_query = query.into();
@@ -3251,25 +3393,32 @@ mod search_tests {
         assert!(app.is_exact_match(0), "whole words, accents aside");
     }
 
+    /// The span of `part` in `text`.
+    fn span_of(text: &str, part: &str) -> Span {
+        Span { offset: text.find(part).unwrap() as u64, len: part.len() as u64 }
+    }
+
+    fn subagent(text: &str, part: &str, description: &str) -> SubagentText {
+        SubagentText {
+            name: "agent-x.jsonl".into(),
+            description: description.into(),
+            description_lc: description.to_lowercase(),
+            text: vec![span_of(text, part)],
+        }
+    }
+
     #[test]
     fn test_hits_in_subagents_are_labelled_and_rank_below_the_conversation() {
-        let dir = tempfile::tempdir().unwrap();
-        // Session b's transcript, with one subagent.
-        let sub = dir.path().join("b/subagents");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("agent-x.jsonl"), "{}\n").unwrap();
-        std::fs::write(sub.join("agent-x.meta.json"), r#"{"description":"Check the Locks"}"#).unwrap();
-        let a_text = "we found a flock race\n";
-        let b_text = "audit the index\n\u{1}check the locks\nfound a flock race\n";
-        let (_cache_dir, cache) = cache_with(&format!("{}{}", a_text, b_text));
+        let text = "we found a flock race\naudit the index\nthey found a flock race\n";
+        let (_cache_dir, cache) = cache_with(text);
         let mut a = make_session("a", "x", "", "p", "main", vec![]);
-        a.text_len = a_text.len() as u32;
+        a.text = vec![span_of(text, "we found a flock race\n")];
         a.timestamp = 1; // older: only relevance can put it first
         let mut b = make_session("b", "y", "", "p", "main", vec![]);
-        b.text_offset = a_text.len() as u64;
-        b.text_len = b_text.len() as u32;
+        b.text = vec![span_of(text, "audit the index\n")];
+        b.subagents = vec![subagent(text, "they found a flock race\n", "Check the Locks")];
         b.timestamp = 2;
-        b.file_path = dir.path().join("b.jsonl");
+        b.file_path = "/p/b.jsonl".into();
         let mut app = App::new(vec![a, b], false, HashSet::new(), cache);
         app.search_query = "flock".into();
         app.apply_search();
@@ -3277,10 +3426,9 @@ mod search_tests {
 
         let snip = app.snippet(1).unwrap();
         let (task, path) = snip.subagent.clone().unwrap();
-        assert_eq!(task, "Check the Locks", "as written in its meta file");
-        assert!(path.unwrap().ends_with("agent-x.jsonl"));
-        let (body, _, _) = one_part(&snip);
-        assert_eq!(body, "found a flock race");
+        assert_eq!(task, "Check the Locks", "as written");
+        assert_eq!(path, Path::new("/p/b/subagents/agent-x.jsonl"));
+        assert_eq!(one_part(&snip).0, "they found a flock race");
         assert_eq!(app.snippet(0).unwrap().subagent, None);
 
         // The description is searchable too.
@@ -3291,16 +3439,123 @@ mod search_tests {
 
     #[test]
     fn test_the_whole_phrase_in_a_subagent_beats_scattered_words() {
-        let text = format!(
-            "the cap semantics are odd\n{}\nthis change affects few\n{}review\nthe semantics change affects routing\n",
-            "x".repeat(300),
-            crate::subagents::MARK as char
-        );
+        let own = format!("the cap semantics are odd\n{}\nthis change affects few\n", "x".repeat(300));
+        let theirs = "the semantics change affects routing\n";
+        let text = format!("{}{}", own, theirs);
         let (_dir, mut app) = searched(&text, "x", "semantics change affects");
+        app.sessions[0].text = vec![span_of(&text, &own)];
+        app.sessions[0].subagents = vec![subagent(&text, theirs, "Review")];
+        app.apply_search();
         let snip = app.snippet(0).unwrap();
         assert!(snip.subagent.is_some(), "{:?}", snip);
-        let (body, _, _) = one_part(&snip);
-        assert_eq!(body, "the semantics change affects routing");
+        assert_eq!(one_part(&snip).0, "the semantics change affects routing");
+    }
+
+    #[test]
+    fn test_text_written_in_several_goes_is_searched_as_one() {
+        let text = "tokio starts\nanother session\nwe tag the release\nredeploy\nthen deploy it\n";
+        let (_dir, mut app) = searched(text, "x", "release tokio");
+        app.sessions[0].text = ["tokio starts\n", "we tag the release\nredeploy\n", "then deploy it\n"]
+            .map(|part| span_of(text, part))
+            .to_vec();
+        app.apply_search();
+        let parts = app.snippet(0).unwrap().parts;
+        let shown: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(shown, ["tokio starts", "we tag the release"]);
+        assert!(parts[0].at < parts[1].at && parts[1].at < 1.0);
+        // A whole word further on beats part of one before it.
+        app.search_query = "deploy".into();
+        app.apply_search();
+        assert!(app.is_exact_match(0));
+        assert_eq!(one_part(&app.snippet(0).unwrap()).0, "then deploy it");
+        // What lies between its pieces is someone else's.
+        app.search_query = "another".into();
+        app.apply_search();
+        assert!(ids(&app).is_empty());
+    }
+
+    #[test]
+    fn test_headless_runs_are_listed_when_asked_for() {
+        let mut a = make_session("a", "deploy", "", "p", "main", vec![]);
+        a.headless = true;
+        let b = make_session("b", "deploy", "", "p", "main", vec![]);
+        let mut pinned = make_session("c", "deploy", "", "p", "main", vec![]);
+        pinned.headless = true;
+        pinned.timestamp = -1;
+        let mut app = App::new(vec![a, b, pinned], false, HashSet::from(["c".to_string()]), empty_cache());
+        app.rebuild_view();
+        assert_eq!(ids(&app), ["c", "b"], "a pin keeps one listed");
+        assert_eq!((app.hidden_headless, app.listable_count()), (1, 2));
+        app.search_query = "nothing".into();
+        app.apply_search();
+        assert_eq!(app.hidden_headless, 0, "none of those match");
+        app.search_query = "is:headless".into();
+        app.apply_search();
+        assert_eq!(ids(&app), ["c", "a"]);
+        app.search_query.clear();
+        app.apply_search();
+        app.toggle_headless();
+        assert_eq!(app.filtered_indices.len(), 3);
+        assert_eq!((app.hidden_headless, app.listable_count()), (0, 3));
+    }
+
+    fn dated(id: &str, timestamp: i64) -> SessionMeta {
+        let mut s = make_session(id, id, "", "p", "main", vec![]);
+        s.timestamp = timestamp;
+        s.file_path = format!("/p/{}.jsonl", id).into();
+        s
+    }
+
+    #[test]
+    fn test_the_list_fills_up_under_a_selection_that_stays() {
+        let mut app = App::new(vec![dated("b", 2), dated("a", 1)], false, HashSet::new(), empty_cache());
+        app.rebuild_view();
+        let all = || vec![dated("c", 3), dated("b", 2), dated("a", 1)];
+        // Nobody has chosen anything yet: the newest is what a start offers.
+        app.replace_sessions(all(), empty_cache());
+        assert_eq!(selected_id(&app), "c");
+        app.touched = true;
+        app.move_to_bottom();
+        app.replace_sessions([vec![dated("d", 4)], all()].concat(), empty_cache());
+        assert_eq!(selected_id(&app), "a");
+        assert_eq!(app.filtered_indices.len(), 4);
+    }
+
+    #[test]
+    fn test_the_index_does_not_undo_what_was_done_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = |id: &str| {
+            let mut s = dated(id, 1);
+            s.file_path = dir.path().join(format!("{}.jsonl", id));
+            std::fs::write(&s.file_path, "{}\n").unwrap();
+            s
+        };
+        let (a, b) = (session("a"), session("b"));
+        let mut app = App::new(vec![a.clone(), b.clone()], false, HashSet::new(), empty_cache());
+        app.trash_dir = Some(dir.path().join("trash"));
+        app.touched = true;
+        app.rebuild_view();
+        app.start_rename();
+        app.rename_input = "New name".into();
+        app.commit_rename();
+        app.move_down();
+        app.delete_selected();
+        // Read before either happened, its text somewhere else by now.
+        let (_text_dir, cache) = cache_with("alpha\nbravo\n");
+        let mut late = vec![a.clone(), b.clone()];
+        late[1].text = vec![Span { offset: 6, len: 6 }];
+        app.replace_sessions(late, cache);
+        assert_eq!(ids(&app), ["a"]);
+        assert_eq!(app.sessions[0].name, "New name");
+        app.undo_delete();
+        assert_eq!(selected_id(&app), "b");
+        app.search_query = "bravo".into();
+        app.apply_search();
+        assert_eq!(ids(&app), ["b"], "found where its text is now");
+        // Read while it was in the trash.
+        app.search_query.clear();
+        app.replace_sessions(vec![a], empty_cache());
+        assert_eq!(app.sessions.len(), 2);
     }
 
     #[test]
@@ -3693,9 +3948,41 @@ mod search_tests {
         app.scope = Scope::Current;
         app.rebuild_view();
         assert!(app.filtered_indices.is_empty());
+        app.search_query = "nothing like it".into();
+        app.apply_search();
         app.widen_scope_if_empty();
-        assert_eq!(app.scope, Scope::All);
+        assert_eq!(app.scope, Scope::All, "whatever is being searched");
+        app.search_query.clear();
+        app.apply_search();
         assert_eq!(app.filtered_indices.len(), 1);
+
+        // The index finds one of this directory after all.
+        let mut found = vec![app.sessions[0].clone(), dated("b", 5)];
+        found[1].cwd = "/Users/me/new-repo".into();
+        app.touched = true;
+        app.replace_sessions(found.clone(), empty_cache());
+        app.undo_widening();
+        assert_eq!(app.scope, Scope::All, "not under someone's hands");
+        app.touched = false;
+        app.undo_widening();
+        assert_eq!((app.scope, ids(&app)), (Scope::Current, vec!["b"]));
+        // Chosen with `a`, it stays.
+        app.toggle_scope();
+        app.undo_widening();
+        assert_eq!(app.scope, Scope::All);
+    }
+
+    #[test]
+    fn test_a_search_does_not_widen_a_scope_that_has_sessions() {
+        let mut a = make_session("a", "x", "", "p", "main", vec![]);
+        a.cwd = "/repo".into();
+        let mut app = App::new(vec![a], false, HashSet::new(), empty_cache());
+        app.scope_root = Some(PathBuf::from("/repo"));
+        app.scope = Scope::Current;
+        app.search_query = "nothing like it".into();
+        app.apply_search();
+        app.widen_scope_if_empty();
+        assert_eq!(app.scope, Scope::Current);
     }
 
     #[test]

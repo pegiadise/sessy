@@ -1,5 +1,8 @@
+use crate::dates::{local_day, parse_timestamp, Date};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,11 +18,10 @@ fn ticket_regex() -> &'static Regex {
     })
 }
 
-pub fn extract_tickets_into(text: &str, out: &mut std::collections::HashSet<String>) {
+fn extract_tickets(text: &str, found: &mut dyn FnMut(&str)) {
     for m in ticket_regex().find_iter(text) {
         let s = m.as_str();
-        let trimmed = if let Some(pos) = s.find('#') { &s[pos..] } else { s };
-        out.insert(trimmed.to_string());
+        found(s.find('#').map_or(s, |pos| &s[pos..]));
     }
 }
 
@@ -63,14 +65,14 @@ pub struct ConversationMessage {
 }
 
 /// A pull request Claude Code linked to the session (`type: "pr-link"`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrLink {
     pub repo: String,
     pub number: u64,
     pub url: String,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HeadMeta {
     pub title: String,
     pub branch: String,
@@ -114,10 +116,9 @@ pub fn human_text(entry: &Value) -> Option<String> {
         .get("origin")
         .and_then(|o| o.get("kind"))
         .and_then(|k| k.as_str())
+        && kind != "human"
     {
-        if kind != "human" {
-            return None;
-        }
+        return None;
     }
     typed_text(entry.get("message")?.get("content")?)
 }
@@ -200,13 +201,14 @@ fn is_injected_context(text: &str) -> bool {
 /// Prompts typed while Claude was busy are logged as queued-command
 /// attachments; a few also come back as a `type:"user"` turn later. This
 /// counts each prompt once.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct QueuedPrompts(std::collections::HashSet<String>);
 
 impl QueuedPrompts {
-    /// Whether `text`, typed in `entry`, is a prompt not seen before.
-    fn is_new(&mut self, entry: &Value, text: &str) -> bool {
-        if queued_prompt(entry).is_some() {
+    /// Whether `text` (queued, or an ordinary turn) is a prompt not seen
+    /// before.
+    fn is_new(&mut self, queued: bool, text: &str) -> bool {
+        if queued {
             self.0.insert(text.to_string());
             true
         } else {
@@ -347,45 +349,18 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
 
 fn push_search_text(out: &mut String, text: &str) {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
+    if !trimmed.is_empty() {
+        crate::fold::fold_into(trimmed, out);
+        out.push('\n');
     }
-    let folded = crate::fold::fold(trimmed);
-    // The byte that marks where a subagent's text starts never occurs in
-    // the text itself.
-    if folded.as_bytes().contains(&crate::subagents::MARK) {
-        out.push_str(&folded.replace(crate::subagents::MARK as char, " "));
-    } else {
-        out.push_str(&folded);
-    }
-    out.push('\n');
 }
 
-/// One entry's searchable text (see `index_entry_text`), without tickets.
-pub fn append_search_text(entry: &Value, out: &mut String) {
-    for_each_search_piece(entry, &mut |piece| push_search_text(out, piece));
-}
-
-/// Accumulate every piece of human-readable text in an entry into the search
-/// text: user messages (string or block form), assistant text and thinking,
-/// tool-use string inputs (commands, paths, …), and tool-result output.
-/// Command noise is filtered (a slash command's arguments are kept); images
-/// and JSON structure are not indexed. Ticket IDs are read from the
-/// text as written (not the raw JSON line, where "\nPROJ-1" reads as
-/// "nPROJ-1" and the system prompt adds noise) and from the branch name.
-fn index_entry_text(
-    entry: &Value,
-    out: &mut String,
-    tickets: &mut std::collections::HashSet<String>,
-) {
-    for_each_search_piece(entry, &mut |piece| {
-        extract_tickets_into(piece, tickets);
-        push_search_text(out, piece);
-    });
-}
-
-/// The pieces of an entry's text the search text is made of, as written:
-/// each is trimmed, lowercased and ended with a newline there.
+/// The pieces of an entry's text the search text is made of, as written
+/// (there each is trimmed, folded and ended with a newline): user messages
+/// (string or block form), assistant text and thinking, tool-use string
+/// inputs (commands, paths, …), and tool-result output. Command noise is
+/// left out (a slash command's arguments are kept), as are images and JSON
+/// structure.
 pub fn for_each_search_piece(entry: &Value, f: &mut dyn FnMut(&str)) {
     if let Some(prompt) = queued_prompt(entry) {
         if let Some(text) = typed_text(prompt) {
@@ -417,10 +392,10 @@ pub fn for_each_search_piece(entry: &Value, f: &mut dyn FnMut(&str)) {
             for block in blocks {
                 match block.get("type").and_then(|t| t.as_str()) {
                     Some("text") => {
-                        if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
-                            if !is_command_noise(t) {
-                                f(t);
-                            }
+                        if let Some(t) = block.get("text").and_then(|t| t.as_str())
+                            && !is_command_noise(t)
+                        {
+                            f(t);
                         }
                     }
                     Some("thinking") => {
@@ -479,10 +454,6 @@ fn recap_text(entry: &Value) -> Option<String> {
 pub struct ScanResult {
     pub head: HeadMeta,
     pub tail: Option<TailMeta>,
-    /// Lowercased searchable text: user messages, assistant text + thinking,
-    /// tool-use string inputs, and tool-result text — everything a person
-    /// could have read in the session, minus JSON structure and images.
-    pub search_text_lc: String,
     pub tickets: Vec<String>,
     /// Claude-generated session title (`type: "ai-title"`), if present.
     pub ai_title: String,
@@ -500,12 +471,182 @@ pub struct ScanResult {
     pub prs: Vec<PrLink>,
     /// Latest "while you were away" recap, if any.
     pub recap: String,
+    /// All of it ran without anyone at the keyboard (`claude -p`, the SDK).
+    pub headless: bool,
 }
 
-/// Reads a transcript a line at a time, keeping what the index needs.
-/// Serializable, so a scan can carry on from where it stopped when the
-/// transcript has only grown (`index` keeps it between runs).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+/// The fields any entry can carry, read without building the rest of it:
+/// most lines of a transcript are bookkeeping nobody searches (logged API
+/// requests, hook output), and they're nearly half its bytes.
+#[derive(Deserialize)]
+struct Common {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(rename = "gitBranch")]
+    branch: Option<String>,
+    timestamp: Option<String>,
+    cwd: Option<String>,
+    slug: Option<String>,
+    version: Option<String>,
+    entrypoint: Option<String>,
+    #[serde(rename = "attributionSkill")]
+    skill: Option<String>,
+}
+
+impl Common {
+    fn read(line: &[u8]) -> Option<Self> {
+        // A field of another type, or one there twice, fails the quick way.
+        serde_json::from_slice(line).ok().or_else(|| {
+            let entry: Value = serde_json::from_slice(line).ok()?;
+            let text = |key: &str| Some(entry.get(key)?.as_str()?.to_string());
+            entry.is_object().then(|| Common {
+                kind: text("type"),
+                branch: text("gitBranch"),
+                timestamp: text("timestamp"),
+                cwd: text("cwd"),
+                slug: text("slug"),
+                version: text("version"),
+                entrypoint: text("entrypoint"),
+                skill: text("attributionSkill"),
+            })
+        })
+    }
+
+    /// Whether the entry has more to read than these fields.
+    fn has_more(&self, line: &[u8]) -> bool {
+        match self.kind.as_deref() {
+            Some(
+                "user" | "assistant" | "system" | "ai-title" | "custom-title" | "permission-mode"
+                | "file-history-snapshot" | "file-history-delta" | "pr-link",
+            ) => true,
+            // Only the prompts typed while Claude was busy.
+            Some("attachment") => memchr::memmem::find(line, b"queued_command").is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// What one transcript line adds to its session. Made from the line alone,
+/// so lines can be read in parallel; `Scanner::apply` takes them in order.
+pub struct Digest {
+    common: Common,
+    more: Option<Box<More>>,
+}
+
+#[derive(Default)]
+struct More {
+    tickets: Vec<String>,
+    ai_title: Option<String>,
+    custom_title: Option<String>,
+    legacy_rename: Option<String>,
+    permission_mode: Option<String>,
+    changed_files: Vec<String>,
+    pr: Option<PrLink>,
+    recap: Option<String>,
+    /// What to call a session with nothing but command noise.
+    noise_title: Option<String>,
+    prompt: Option<Prompt>,
+}
+
+/// Something the person typed.
+struct Prompt {
+    text: String,
+    /// Sent while Claude was busy (see `QueuedPrompts`).
+    queued: bool,
+}
+
+/// Read one line of a transcript; its searchable text goes on the end of
+/// `text`. `None` when it isn't an entry.
+pub fn digest(line: &[u8], text: &mut String) -> Option<Digest> {
+    let common = Common::read(line)?;
+    if !common.has_more(line) {
+        return Some(Digest { common, more: None });
+    }
+    let entry: Value = serde_json::from_slice(line).ok()?;
+    let string = |key: &str| entry.get(key).and_then(|v| v.as_str());
+    let mut more = More::default();
+
+    // Ticket IDs are read from the text as written, not the raw JSON line,
+    // where "\nPROJ-1" reads as "nPROJ-1".
+    for_each_search_piece(&entry, &mut |piece| {
+        extract_tickets(piece, &mut |t| more.tickets.push(t.to_string()));
+        push_search_text(text, piece);
+    });
+
+    match common.kind.as_deref() {
+        Some("ai-title") => more.ai_title = string("aiTitle").map(|t| one_line(t, 200)),
+        // `/rename` (and Claude Code's own naming) persists the title here.
+        Some("custom-title") => more.custom_title = string("customTitle").map(|t| one_line(t, 200)),
+        Some("permission-mode") => more.permission_mode = string("permissionMode").map(str::to_string),
+        Some("file-history-snapshot") => {
+            if let Some(backups) = entry
+                .get("snapshot")
+                .and_then(|s| s.get("trackedFileBackups"))
+                .and_then(|b| b.as_object())
+            {
+                more.changed_files.extend(backups.keys().cloned());
+            }
+        }
+        // Newer Claude Code records edits one file at a time.
+        Some("file-history-delta") => {
+            more.changed_files.extend(string("trackingPath").map(str::to_string));
+        }
+        Some("pr-link") => {
+            more.pr = entry.get("prNumber").and_then(|n| n.as_u64()).map(|number| PrLink {
+                repo: string("prRepository").unwrap_or("").to_string(),
+                number,
+                url: string("prUrl").unwrap_or("").to_string(),
+            });
+        }
+        Some("system") => more.recap = recap_text(&entry).map(|r| one_line(&r, 1000)),
+        Some("user") => {
+            more.noise_title = entry
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .filter(|c| is_command_noise(c))
+                .map(command_noise_title);
+        }
+        _ => {}
+    }
+    // Pre-`custom-title` Claude Code only recorded /rename as a local
+    // command. A bare `/rename` (auto-generated name) has empty args and
+    // must not clear a name set earlier.
+    if string("subtype") == Some("local_command") {
+        more.legacy_rename = string("content")
+            .filter(|c| c.contains("<command-name>/rename</command-name>"))
+            .and_then(extract_command_args)
+            .map(|args| one_line(args, 200))
+            .filter(|args| !args.is_empty());
+    }
+    // Sidechain turns belong to subagents, not the person; the preview
+    // skips them, so titles and counts must too.
+    if !flag(&entry, "isSidechain") {
+        more.prompt = human_text(&entry).map(|text| Prompt {
+            text,
+            queued: queued_prompt(&entry).is_some(),
+        });
+    }
+    Some(Digest { common, more: Some(Box::new(more)) })
+}
+
+/// The searchable text of one line of a subagent's transcript, on the end
+/// of `text`.
+pub fn subagent_text(line: &[u8], text: &mut String) {
+    if !Common::read(line).is_some_and(|c| c.has_more(line)) {
+        return;
+    }
+    if let Ok(entry) = serde_json::from_slice::<Value>(line) {
+        for_each_search_piece(&entry, &mut |piece| push_search_text(text, piece));
+    }
+}
+
+/// What the index knows about a session from its transcript's lines, taken
+/// in order. Serializable, so a scan can carry on from where it stopped when
+/// the transcript has only grown (`index` keeps it between runs).
+///
+/// Changing its fields, or what they mean, needs a new `index::VERSION`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Scanner {
     head: Option<HeadMeta>,
     working_head: HeadMeta,
@@ -514,188 +655,97 @@ pub struct Scanner {
     custom_title: String,
     legacy_rename: String,
     fallback_title: String,
-    tickets_set: std::collections::HashSet<String>,
+    tickets: BTreeSet<String>,
     ai_title: String,
     permission_mode: String,
     cc_version: String,
-    skills_set: std::collections::HashSet<String>,
-    changed_files_set: std::collections::HashSet<String>,
+    skills: BTreeSet<String>,
+    changed_files: BTreeSet<String>,
     message_count: u32,
     prs: Vec<PrLink>,
     recap: String,
     last_branch: String,
     /// Prompts queued while Claude was busy, not yet seen again as a turn.
     queued: QueuedPrompts,
+    /// Some of it ran headless (`claude -p`, the SDK).
+    headless: bool,
+    /// Some of it ran in a Claude Code someone was using.
+    interactive: bool,
 }
 
 impl Scanner {
-    /// Take in one line of the transcript; its searchable text goes on the
-    /// end of `search_text_lc`.
-    pub fn feed(&mut self, line: &str, search_text_lc: &mut String) {
-        if line.trim().is_empty() {
-            return;
+    pub fn apply(&mut self, digest: Digest) {
+        let Digest { common, more } = digest;
+        let fill = |slot: &mut String, value: Option<String>| {
+            if slot.is_empty() {
+                *slot = value.unwrap_or_default();
+            }
+        };
+        if let Some(entrypoint) = &common.entrypoint {
+            // "sdk-cli", "sdk-ts", "sdk-py"; "cli", "claude-desktop", ….
+            if entrypoint.starts_with("sdk") {
+                self.headless = true;
+            } else {
+                self.interactive = true;
+            }
         }
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+        if let Some(branch) = common.branch
+            && branch != self.last_branch
+        {
+            extract_tickets(&branch, &mut |t| {
+                self.tickets.insert(t.to_string());
+            });
+            fill(&mut self.working_head.branch, Some(branch.clone()));
+            self.last_branch = branch;
+        }
+        if let Some(skill) = common.skill.filter(|s| !s.is_empty()) {
+            self.skills.insert(skill);
+        }
+        fill(&mut self.cc_version, common.version);
+        fill(&mut self.working_head.slug, common.slug);
+        fill(&mut self.working_head.cwd, common.cwd);
+        if let Some(ts) = common.timestamp {
+            fill(&mut self.working_head.first_timestamp, Some(ts.clone()));
+            self.last_timestamp = ts;
+        }
+
+        let Some(more) = more else {
             return;
         };
-
-        index_entry_text(&entry, search_text_lc, &mut self.tickets_set);
-        if let Some(b) = entry.get("gitBranch").and_then(|b| b.as_str()) {
-            if b != self.last_branch {
-                extract_tickets_into(b, &mut self.tickets_set);
-                self.last_branch = b.to_string();
+        self.tickets.extend(more.tickets);
+        self.changed_files.extend(more.changed_files);
+        let set = |slot: &mut String, value: Option<String>| {
+            if let Some(value) = value {
+                *slot = value;
+            }
+        };
+        set(&mut self.ai_title, more.ai_title);
+        set(&mut self.custom_title, more.custom_title);
+        set(&mut self.legacy_rename, more.legacy_rename);
+        set(&mut self.permission_mode, more.permission_mode);
+        set(&mut self.recap, more.recap);
+        // The first command-noise turn, so command-only sessions (someone
+        // opened Claude and ran /exit) still get a listable title.
+        fill(&mut self.fallback_title, more.noise_title);
+        if let Some(pr) = more.pr {
+            // `#123` finds the session through ticket search.
+            self.tickets.insert(format!("#{}", pr.number));
+            if !self.prs.iter().any(|p| p.number == pr.number && p.url == pr.url) {
+                self.prs.push(pr);
             }
         }
-
-        // Modern-format metadata, harvested in the same single pass.
-        match entry.get("type").and_then(|t| t.as_str()) {
-            Some("ai-title") => {
-                if let Some(t) = entry.get("aiTitle").and_then(|t| t.as_str()) {
-                    self.ai_title = one_line(t, 200);
-                }
+        if let Some(prompt) = more.prompt.filter(|p| self.queued.is_new(p.queued, &p.text)) {
+            let line = one_line(&prompt.text, 200);
+            self.message_count += 1;
+            if self.head.is_none() {
+                self.head = Some(HeadMeta { title: line.clone(), ..self.working_head.clone() });
             }
-            // `/rename` (and Claude Code's own naming) persists the title here.
-            Some("custom-title") => {
-                if let Some(t) = entry.get("customTitle").and_then(|t| t.as_str()) {
-                    self.custom_title = one_line(t, 200);
-                }
-            }
-            Some("permission-mode") => {
-                if let Some(m) = entry.get("permissionMode").and_then(|m| m.as_str()) {
-                    self.permission_mode = m.to_string();
-                }
-            }
-            Some("file-history-snapshot") => {
-                if let Some(backups) = entry
-                    .get("snapshot")
-                    .and_then(|s| s.get("trackedFileBackups"))
-                    .and_then(|b| b.as_object())
-                {
-                    for path in backups.keys() {
-                        self.changed_files_set.insert(path.clone());
-                    }
-                }
-            }
-            // Newer Claude Code records edits one file at a time.
-            Some("file-history-delta") => {
-                if let Some(p) = entry.get("trackingPath").and_then(|p| p.as_str()) {
-                    self.changed_files_set.insert(p.to_string());
-                }
-            }
-            Some("pr-link") => {
-                let number = entry.get("prNumber").and_then(|n| n.as_u64());
-                let url = entry.get("prUrl").and_then(|u| u.as_str()).unwrap_or("");
-                if let Some(number) = number {
-                    if !self.prs.iter().any(|p| p.number == number && p.url == url) {
-                        self.prs.push(PrLink {
-                            repo: entry
-                                .get("prRepository")
-                                .and_then(|r| r.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            number,
-                            url: url.to_string(),
-                        });
-                    }
-                    // `#123` finds the session through ticket search.
-                    self.tickets_set.insert(format!("#{}", number));
-                }
-            }
-            _ => {}
-        }
-        if let Some(r) = recap_text(&entry) {
-            self.recap = one_line(&r, 1000);
-        }
-        if self.cc_version.is_empty() {
-            if let Some(v) = entry.get("version").and_then(|v| v.as_str()) {
-                self.cc_version = v.to_string();
-            }
-        }
-        if let Some(skill) = entry.get("attributionSkill").and_then(|s| s.as_str()) {
-            if !skill.is_empty() {
-                self.skills_set.insert(skill.to_string());
-            }
-        }
-
-        if self.working_head.branch.is_empty() {
-            if let Some(b) = entry.get("gitBranch").and_then(|b| b.as_str()) {
-                self.working_head.branch = b.to_string();
-            }
-        }
-        if self.working_head.slug.is_empty() {
-            if let Some(s) = entry.get("slug").and_then(|s| s.as_str()) {
-                self.working_head.slug = s.to_string();
-            }
-        }
-        if self.working_head.first_timestamp.is_empty() {
-            if let Some(ts) = entry.get("timestamp").and_then(|t| t.as_str()) {
-                self.working_head.first_timestamp = ts.to_string();
-            }
-        }
-        if self.working_head.cwd.is_empty() {
-            if let Some(c) = entry.get("cwd").and_then(|c| c.as_str()) {
-                self.working_head.cwd = c.to_string();
-            }
-        }
-
-        if let Some(ts) = entry.get("timestamp").and_then(|t| t.as_str()) {
-            self.last_timestamp = ts.to_string();
-        }
-
-        // Remember the first command-noise turn so command-only sessions
-        // (someone opened Claude and ran /exit) still get a listable title.
-        if self.fallback_title.is_empty()
-            && entry.get("type").and_then(|t| t.as_str()) == Some("user")
-        {
-            if let Some(c) = entry
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                if is_command_noise(c) {
-                    self.fallback_title = command_noise_title(c);
-                }
-            }
-        }
-
-        // Sidechain turns belong to subagents, not the person; the preview
-        // skips them, so titles and counts must too.
-        if !flag(&entry, "isSidechain") {
-            if let Some(text) = human_text(&entry).filter(|t| self.queued.is_new(&entry, t)) {
-                let line = one_line(&text, 200);
-                self.message_count += 1;
-                if self.head.is_none() {
-                    self.head = Some(HeadMeta {
-                        title: line.clone(),
-                        branch: self.working_head.branch.clone(),
-                        slug: self.working_head.slug.clone(),
-                        first_timestamp: self.working_head.first_timestamp.clone(),
-                        cwd: self.working_head.cwd.clone(),
-                    });
-                }
-                self.last_human_message = line;
-            }
-        }
-
-        // Pre-`custom-title` Claude Code only recorded /rename as a local
-        // command. A bare `/rename` (auto-generated name) has empty args and
-        // must not clear a name set earlier.
-        if entry.get("subtype").and_then(|s| s.as_str()) == Some("local_command") {
-            if let Some(content) = entry.get("content").and_then(|c| c.as_str()) {
-                if content.contains("<command-name>/rename</command-name>") {
-                    if let Some(args) = extract_command_args(content) {
-                        let args = one_line(args, 200);
-                        if !args.is_empty() {
-                            self.legacy_rename = args;
-                        }
-                    }
-                }
-            }
+            self.last_human_message = line;
         }
     }
 
     /// What the scan found so far, `None` when nothing listable (no prompt,
-    /// not even a command). The search text isn't part of it.
+    /// not even a command).
     pub fn result(&self) -> Option<ScanResult> {
         let rename = if self.custom_title.is_empty() {
             self.legacy_rename.clone()
@@ -727,82 +777,39 @@ impl Scanner {
                 rename,
             })
         };
-        let sorted = |set: &std::collections::HashSet<String>| {
-            let mut v: Vec<String> = set.iter().cloned().collect();
-            v.sort();
-            v
-        };
         Some(ScanResult {
             head,
             tail,
-            search_text_lc: String::new(),
-            tickets: sorted(&self.tickets_set),
+            tickets: self.tickets.iter().cloned().collect(),
             ai_title: self.ai_title.clone(),
             permission_mode: self.permission_mode.clone(),
             cc_version: self.cc_version.clone(),
-            skills: sorted(&self.skills_set),
-            changed_files: sorted(&self.changed_files_set),
+            skills: self.skills.iter().cloned().collect(),
+            changed_files: self.changed_files.iter().cloned().collect(),
             message_count: self.message_count,
             prs: self.prs.clone(),
             recap: self.recap.clone(),
+            headless: self.headless && !self.interactive,
         })
     }
 }
 
-/// A transcript read from `from` (a line start) to its last complete line.
-/// A last line still being written (no newline yet) is fed too, so the
-/// result is current, but not counted in the returned scanner and offset:
-/// carrying on from there reads it again, whole.
-pub struct ScanPart {
-    /// The scan up to `scanned`, to carry on from later.
-    pub resumable: Scanner,
-    /// Byte offset just past the last complete line.
-    pub scanned: u64,
-    /// Search text of the complete lines, then of the unfinished one.
-    pub text: String,
-    pub text_complete: usize,
-    /// The scan including the unfinished line.
-    pub current: Scanner,
+/// Whether `line`, the last of a file and without a newline, is whole: a
+/// file that just doesn't end in one, not a line still being written.
+pub fn is_whole_entry(line: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok()
 }
 
-pub fn scan_from(path: &Path, mut scanner: Scanner, from: u64) -> Option<ScanPart> {
-    use std::io::{BufRead, Seek, SeekFrom};
-    let mut file = File::open(path).ok()?;
-    file.seek(SeekFrom::Start(from)).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut text = String::new();
-    let mut scanned = from;
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        if buf.last() != Some(&b'\n') {
-            // Unfinished: count it in the current result only.
-            let text_complete = text.len();
-            let resumable = scanner.clone();
-            if let Ok(line) = std::str::from_utf8(&buf) {
-                scanner.feed(line, &mut text);
-            }
-            return Some(ScanPart { resumable, scanned, text, text_complete, current: scanner });
-        }
-        scanned += n as u64;
-        // Lines that aren't UTF-8 can't be JSON; skip them as before.
-        if let Ok(line) = std::str::from_utf8(&buf) {
-            scanner.feed(line.trim_end_matches(['\n', '\r']), &mut text);
+/// Scan a whole transcript at once (tests).
+#[cfg(test)]
+pub fn scan_session(path: &Path) -> Option<ScanResult> {
+    let mut scanner = Scanner::default();
+    for line in std::fs::read(path).ok()?.split(|&b| b == b'\n') {
+        if let Some(d) = digest(line, &mut String::new()) {
+            scanner.apply(d);
         }
     }
-    let text_complete = text.len();
-    Some(ScanPart { resumable: scanner.clone(), scanned, text, text_complete, current: scanner })
-}
-
-pub fn scan_session(path: &Path) -> Option<ScanResult> {
-    let part = scan_from(path, Scanner::default(), 0)?;
-    let mut result = part.current.result()?;
-    result.search_text_lc = part.text;
-    Some(result)
+    scanner.result()
 }
 
 /// User + assistant text messages, with tool use filtered out. Used by export.
@@ -847,8 +854,8 @@ pub struct ConversationTail {
     emitted: usize,
     /// The first dated message's day and line, where its day rule goes
     /// once a second day comes.
-    first_day: Option<(chrono::NaiveDate, usize)>,
-    last_day: Option<chrono::NaiveDate>,
+    first_day: Option<(Date, usize)>,
+    last_day: Option<Date>,
     /// Day rules are in: more than one day so far.
     ruled: bool,
 }
@@ -953,15 +960,15 @@ pub fn read_conversation(path: &Path, tail: &mut ConversationTail) -> MoreConver
     more
 }
 
-fn day_rule(day: chrono::NaiveDate) -> String {
-    day.format("%a %b %-d, %Y").to_string()
+fn day_rule(day: Date) -> String {
+    day.strftime("%a %b %-d, %Y").to_string()
 }
 
 /// The preview lines of one transcript entry.
 fn conversation_lines(entry: &Value, tail: &mut ConversationTail, out: &mut Vec<(Speaker, String)>) {
     match entry.get("type").and_then(|t| t.as_str()).unwrap_or("") {
         "user" | "attachment" => {
-            if let Some(text) = human_text(entry).filter(|t| tail.queued.is_new(entry, t)) {
+            if let Some(text) = human_text(entry).filter(|t| tail.queued.is_new(queued_prompt(entry).is_some(), t)) {
                 out.push((Speaker::User, text));
             }
         }
@@ -996,10 +1003,8 @@ fn conversation_lines(entry: &Value, tail: &mut ConversationTail, out: &mut Vec<
 }
 
 /// Local day an entry was written, from its `timestamp`.
-fn entry_day(entry: &Value) -> Option<chrono::NaiveDate> {
-    let ts = entry.get("timestamp")?.as_str()?;
-    let dt = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
-    Some(dt.with_timezone(&chrono::Local).date_naive())
+fn entry_day(entry: &Value) -> Option<Date> {
+    local_day(parse_timestamp(entry.get("timestamp")?.as_str()?)?)
 }
 
 /// Build a one-line summary of a tool call: the tool name plus its most telling
@@ -1157,7 +1162,7 @@ mod tests {
     #[test]
     fn test_extract_tickets_positive() {
         let mut out = std::collections::HashSet::new();
-        extract_tickets_into("see PROJ-123 and ABC-78 please", &mut out);
+        extract_tickets("see PROJ-123 and ABC-78 please", &mut |t| { out.insert(t.to_string()); });
         assert!(out.contains("PROJ-123"));
         assert!(out.contains("ABC-78"));
     }
@@ -1165,7 +1170,7 @@ mod tests {
     #[test]
     fn test_extract_tickets_hash_form() {
         let mut out = std::collections::HashSet::new();
-        extract_tickets_into("fixes #456 and refs #7", &mut out);
+        extract_tickets("fixes #456 and refs #7", &mut |t| { out.insert(t.to_string()); });
         assert!(out.contains("#456"));
         assert!(out.contains("#7"));
     }
@@ -1173,21 +1178,21 @@ mod tests {
     #[test]
     fn test_extract_tickets_negative() {
         let mut out = std::collections::HashSet::new();
-        extract_tickets_into("lowercase-99 and A-99 and proj-123", &mut out);
+        extract_tickets("lowercase-99 and A-99 and proj-123", &mut |t| { out.insert(t.to_string()); });
         assert!(out.is_empty(), "got: {:?}", out);
     }
 
     #[test]
     fn test_extract_tickets_dedupes() {
         let mut out = std::collections::HashSet::new();
-        extract_tickets_into("PROJ-1 PROJ-1 PROJ-1", &mut out);
+        extract_tickets("PROJ-1 PROJ-1 PROJ-1", &mut |t| { out.insert(t.to_string()); });
         assert_eq!(out.len(), 1);
     }
 
     #[test]
     fn test_extract_tickets_word_boundaries() {
         let mut out = std::collections::HashSet::new();
-        extract_tickets_into("xPROJ-1y and (PROJ-2)", &mut out);
+        extract_tickets("xPROJ-1y and (PROJ-2)", &mut |t| { out.insert(t.to_string()); });
         assert!(!out.contains("PROJ-1"));
         assert!(out.contains("PROJ-2"));
     }
@@ -1201,17 +1206,17 @@ mod tests {
         let tail = result.tail.expect("should have tail");
         assert_eq!(tail.last_human_message, "looks good, ship it");
         assert!(
-            result.search_text_lc.contains("build a cool thing"),
+            search_text(&fixture_path("simple_session.jsonl")).contains("build a cool thing"),
             "got: {:?}",
-            result.search_text_lc
+            search_text(&fixture_path("simple_session.jsonl"))
         );
         assert!(
-            result.search_text_lc.contains("looks good, ship it"),
+            search_text(&fixture_path("simple_session.jsonl")).contains("looks good, ship it"),
             "got: {:?}",
-            result.search_text_lc
+            search_text(&fixture_path("simple_session.jsonl"))
         );
         assert!(
-            result.search_text_lc.chars().all(|c: char| !c.is_uppercase()),
+            search_text(&fixture_path("simple_session.jsonl")).chars().all(|c: char| !c.is_uppercase()),
             "should be lowercased"
         );
     }
@@ -1280,6 +1285,43 @@ mod tests {
         assert_eq!(tail.rename, "", "malformed rename must be ignored");
     }
 
+    fn search_text(path: &Path) -> String {
+        let mut text = String::new();
+        for line in std::fs::read(path).unwrap().split(|&b| b == b'\n') {
+            digest(line, &mut text);
+        }
+        text
+    }
+
+    #[test]
+    fn test_headless_means_nobody_was_ever_at_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = |entrypoint: &str| serde_json::json!({"type": "user", "entrypoint": entrypoint,
+                                                         "message": {"content": "hello"}});
+        let headless = |lines: &[serde_json::Value]| scan_session(&transcript(&dir, lines)).unwrap().headless;
+        assert!(headless(&[turn("sdk-cli")]));
+        assert!(!headless(&[turn("cli")]));
+        assert!(!headless(&[turn("sdk-ts"), turn("cli")]), "started by a script, resumed by hand");
+        assert!(!headless(&[serde_json::json!({"type": "user", "message": {"content": "old format"}})]));
+    }
+
+    #[test]
+    fn test_bookkeeping_lines_still_date_the_session() {
+        // Read the quick way, and (a field of an odd type) the slow way.
+        let dir = tempfile::tempdir().unwrap();
+        for slug in [serde_json::json!("brave-otter"), serde_json::json!(7)] {
+            let path = transcript(&dir, &[
+                serde_json::json!({"type": "user", "timestamp": "2026-11-10T10:00:00Z", "message": {"content": "hi"}}),
+                serde_json::json!({"type": "api-request", "timestamp": "2026-11-10T11:00:00Z", "slug": slug,
+                                   "gitBranch": "fix/WEB-3", "body": {"content": "docx"}}),
+            ]);
+            let scan = scan_session(&path).unwrap();
+            assert_eq!(scan.tail.unwrap().last_timestamp, "2026-11-10T11:00:00Z");
+            assert_eq!(scan.tickets, ["WEB-3"]);
+            assert_eq!(search_text(&path), "hi\n");
+        }
+    }
+
     fn transcript(dir: &tempfile::TempDir, lines: &[serde_json::Value]) -> std::path::PathBuf {
         use std::io::Write;
         let path = dir.path().join("s.jsonl");
@@ -1317,8 +1359,8 @@ mod tests {
         let scan = scan_session(&path).unwrap();
         assert_eq!(scan.message_count, 3, "typed: the first turn and two queued prompts");
         assert_eq!(scan.tail.unwrap().last_human_message, "and the tests");
-        assert!(scan.search_text_lc.contains("also check the logger"));
-        assert!(!scan.search_text_lc.contains("another session"));
+        assert!(search_text(&path).contains("also check the logger"));
+        assert!(!search_text(&path).contains("another session"));
 
         let users: Vec<String> = extract_conversation_ext(&path, false)
             .into_iter()
@@ -1337,7 +1379,7 @@ mod tests {
             serde_json::json!({"type": "user", "message": {"role": "user", "content": "hello"}}),
         ]);
         let scan = scan_session(&path).unwrap();
-        assert!(!scan.search_text_lc.contains("docx"));
+        assert!(!search_text(&path).contains("docx"));
         assert!(scan.tickets.is_empty(), "nor its ticket-like words");
     }
 
@@ -1433,7 +1475,7 @@ mod tests {
             "task notification must not become the left-off line"
         );
         assert!(
-            !result.search_text_lc.contains("command-name"),
+            !search_text(&path).contains("command-name"),
             "noise must not enter the search text"
         );
     }
@@ -1461,21 +1503,19 @@ mod tests {
 
     #[test]
     fn test_search_text_includes_assistant_text() {
-        let result = scan_session(&fixture_path("complex_session.jsonl")).expect("should scan");
         assert!(
-            result.search_text_lc.contains("i'll set up jwt auth."),
+            search_text(&fixture_path("complex_session.jsonl")).contains("i'll set up jwt auth."),
             "assistant text must be searchable, got: {:?}",
-            result.search_text_lc
+            search_text(&fixture_path("complex_session.jsonl"))
         );
     }
 
     #[test]
     fn test_search_text_includes_array_form_user_text() {
-        let result = scan_session(&fixture_path("complex_session.jsonl")).expect("should scan");
         assert!(
-            result.search_text_lc.contains("skill loaded: auth-helper"),
+            search_text(&fixture_path("complex_session.jsonl")).contains("skill loaded: auth-helper"),
             "array-form user text must be searchable, got: {:?}",
-            result.search_text_lc
+            search_text(&fixture_path("complex_session.jsonl"))
         );
     }
 
@@ -1516,10 +1556,10 @@ mod tests {
             "warning: unused variable `zeta`",
         ] {
             assert!(
-                result.search_text_lc.contains(needle),
+                search_text(&path).contains(needle),
                 "search text must contain {:?}, got: {:?}",
                 needle,
-                result.search_text_lc
+                search_text(&path)
             );
         }
         // Deep content must not affect the human message count.
@@ -1563,7 +1603,7 @@ mod tests {
             r.recap,
             "Both flaky specs are fixed and PR #42 is open. Next: merge after CI."
         );
-        assert!(r.search_text_lc.contains("/loop fix the flaky tests"));
+        assert!(search_text(&fixture_path("current_format_session.jsonl")).contains("/loop fix the flaky tests"));
     }
 
     #[test]
