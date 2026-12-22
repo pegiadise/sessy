@@ -6,7 +6,7 @@ TUI session manager for Claude Code — browse, search, preview, and resume conv
 
 ## Status (2026-12-22)
 
-- Latest release **v1.6.0** (2026-11-12): on crates.io, tagged, GitHub release published. **1.7.0 is ready in the tree, not released.** `Cargo.toml` is the source of truth for the version.
+- Latest release **v1.7.0** (2026-12-22): on crates.io, tagged, GitHub release published. `Cargo.toml` is the source of truth for the version.
 - Rust 2024 edition, MSRV 1.88 (`rust-version` in `Cargo.toml`, the README and `.github/workflows/ci.yml` say so too). Raised from 1.86 for ratatui 0.30.1+.
 - Dependencies are at latest stable as of 2026-12-22, and `cargo audit` is clean. `cargo update --verbose` lists what Cargo's MSRV-aware resolver holds back (`uuid`, a dependency of ours' dependencies, needs 1.89).
 - `postcard` replaced `bincode` and `jiff` replaced `chrono` in 1.7.0: both were unmaintained (RUSTSEC-2025-0141, RUSTSEC-2026-0543).
