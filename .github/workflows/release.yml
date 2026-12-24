@@ -1,0 +1,89 @@
+# Builds the binaries of a version when its tag is pushed, and makes the
+# GitHub release with them. Started by hand it only builds, to try it out.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # (The oldest Ubuntu there is, for the oldest glibc.)
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is this version's
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
+      # (No cache: what's released is built from the sources alone.)
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Pack
+        run: |
+          dir="sessy-$TARGET"
+          mkdir "$dir"
+          cp README.md CHANGELOG.md LICENSE "$dir/"
+          if [[ "$TARGET" == *windows* ]]; then
+            cp "target/$TARGET/release/sessy.exe" "$dir/"
+            7z a "$dir.zip" "$dir"
+          else
+            cp "target/$TARGET/release/sessy" "$dir/"
+            tar -czf "$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sessy-${{ matrix.target }}
+          path: |
+            sessy-*.tar.gz
+            sessy-*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Signed statements of where each file was built (`gh attestation verify`).
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum sessy-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/sessy-*
+      - name: Release
+        run: |
+          scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+          fi

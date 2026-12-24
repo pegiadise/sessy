@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 /// Of `sessions.bin`. Bump it when `Cache` (or anything in it, `Scanner`
 /// included) changes, or what a scan finds: the next start reads everything
 /// again.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAGIC: &[u8; 8] = b"sessyidx";
 const INDEX_FILE: &str = "sessions.bin";
 
@@ -97,16 +97,35 @@ fn is_session_file(path: &Path) -> bool {
 fn index_dir() -> PathBuf {
     let base = cache_dir();
     remove_indexes_of_gone_folders(&base);
-    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
-    let config = real(claude_config_dir());
-    if dirs::home_dir().is_none_or(|home| real(home.join(".claude")) == config) {
+    let Some((name, config)) = other_config() else {
         return base;
-    }
-    let config = config.to_string_lossy();
-    let dir = base.join(format!("{}{:016x}", OTHER_CONFIG, fnv(config.as_bytes())));
+    };
+    let dir = base.join(format!("{}{}", OTHER_CONFIG, name));
     crate::cache_dir::create_private_dir(&dir);
     let _ = write_private(&dir.join(CONFIG_PATH), config.as_bytes());
     dir
+}
+
+/// A short name for the current config directory, and its path, when it's
+/// not `~/.claude`.
+pub fn other_config() -> Option<(String, String)> {
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    let config = real(claude_config_dir());
+    if dirs::home_dir().is_none_or(|home| real(home.join(".claude")) == config) {
+        return None;
+    }
+    let config = config.to_string_lossy().into_owned();
+    Some((format!("{:016x}", fnv(config.as_bytes())), config))
+}
+
+/// A name for the current config directory where what's kept has to go back
+/// to the right one: `None` for `~/.claude` itself, not for one that's a link
+/// (to a profile's, say, and to another's tomorrow).
+pub fn config_name() -> Option<String> {
+    let config = claude_config_dir();
+    let real = fs::canonicalize(&config).unwrap_or(config);
+    let plain = dirs::home_dir().map(|home| fs::canonicalize(&home).unwrap_or(home).join(".claude"));
+    (plain.as_ref() != Some(&real)).then(|| format!("{:016x}", fnv(real.to_string_lossy().as_bytes())))
 }
 
 /// Start of the name of another config directory's index folder, and the
@@ -245,6 +264,9 @@ impl Entry {
             prs: scan.prs,
             recap: scan.recap,
             headless: scan.headless,
+            desktop: scan.desktop,
+            cost: scan.cost,
+            modified: self.own.mtime.div_euclid(1_000_000_000),
             text: self.own.text.clone(),
             subagents: self
                 .subagents
@@ -258,6 +280,23 @@ impl Entry {
                 .collect(),
         })
     }
+}
+
+/// What the list would say of the transcript at `path`, which isn't in it.
+pub fn read_one(path: &Path) -> Option<SessionMeta> {
+    use std::io::BufRead;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut scanner = Scanner::default();
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        if let Some(digest) = crate::parser::digest(&line.ok()?, &mut String::new()) {
+            scanner.apply(digest);
+        }
+    }
+    let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let own = Source { mtime: i64::try_from(since.as_nanos()).ok()?, size: meta.len(), ..Default::default() };
+    let home = dirs::home_dir().unwrap_or_default();
+    Entry { path: path.to_path_buf(), own, scanner, ..Default::default() }.session(&home.to_string_lossy())
 }
 
 fn compute_duration(first: &str, last: &str) -> u64 {

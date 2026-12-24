@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub struct Config {
     /// "current" (launch directory only) or "all" (every project).
     pub scope: String,
-    /// "date", "size", "duration", or "messages".
+    /// "date", "size", "duration", "messages", or "cost".
     pub sort: String,
     /// Start with tool-use activity shown in the preview.
     pub show_tool_activity: bool,
@@ -73,7 +73,7 @@ impl Config {
             }
         };
         check("scope", &self.scope, &["current", "all"], &mut out);
-        check("sort", &self.sort, &["date", "size", "duration", "messages"], &mut out);
+        check("sort", &self.sort, &["date", "size", "duration", "messages", "cost"], &mut out);
         check("enter", &self.enter, &["yolo", "safe"], &mut out);
         check("headless", &self.headless, &["hide", "show"], &mut out);
         check("density", &self.density, &["comfortable", "compact"], &mut out);
@@ -93,6 +93,7 @@ impl Config {
             "size" => SortMode::Size,
             "duration" => SortMode::Duration,
             "messages" => SortMode::Messages,
+            "cost" => SortMode::Cost,
             _ => SortMode::Date,
         }
     }
@@ -253,7 +254,7 @@ mod tests {
             problems("Enter = \"safe\"\nsort = \"newest\"\nenter = \"sfae\""),
             [
                 "unknown key `Enter`",
-                "sort = \"newest\" isn't date or size or duration or messages",
+                "sort = \"newest\" isn't date or size or duration or messages or cost",
                 "enter = \"sfae\" isn't yolo or safe",
             ]
         );

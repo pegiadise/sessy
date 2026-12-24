@@ -1,6 +1,6 @@
-use sessy::{app, bookmarks, config, index, live, preview, screen, session, trash, ui};
+use sessy::{app, bookmarks, config, index, keep, live, preview, retention, screen, session, trash, ui};
 use app::{App, AppAction, Focus, Scope, ViewMode};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -36,6 +36,15 @@ struct Cli {
     #[arg(long)]
     purge: bool,
 
+    /// List the sessions as JSON, newest first, instead of opening sessy;
+    /// `--all`, `--project` and `--recent` choose which
+    #[arg(long, conflicts_with_all = ["print", "purge"])]
+    json: bool,
+
+    /// Print the completions script for a shell
+    #[arg(long, value_name = "SHELL", exclusive = true)]
+    completions: Option<clap_complete::Shell>,
+
     /// Mouse support: wheel scrolling, click to select, double-click to
     /// resume (also config `mouse = true`)
     #[arg(long)]
@@ -44,6 +53,11 @@ struct Cli {
 
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
+    if let Some(shell) = cli.completions {
+        let mut script = Vec::new();
+        clap_complete::generate(shell, &mut Cli::command(), "sessy", &mut script);
+        return write_out(&script);
+    }
 
     // Validate flags before the (potentially slow) index build.
     let recent_secs = match cli.recent.as_deref() {
@@ -81,26 +95,79 @@ fn main() -> io::Result<()> {
         return run_purge(&sessions, &index);
     }
 
+    let pins_file = bookmarks::bookmarks_path();
+    let (pins, pins_problem) = bookmarks::load(&pins_file);
+    // Pinned sessions Claude Code has deleted come back before the index
+    // looks. Only when it's certain what is pinned: a damaged file that was
+    // set aside, now or at an earlier start, may name more.
+    let retention = retention::Retention::load();
+    let keep = keep::Keep::for_claude(&retention);
+    let pins_sure = bookmarks::load_strict(&pins_file);
+    let pins_known = pins_moved.is_ok() && pins_sure.is_ok();
+    let pins_problem = pins_problem.or(pins_sure.err().map(|e| format!("Pinned sessions aren't put back: {}", e)));
+    let gone = if pins_known { keep.start(&pins, &retention) } else { Default::default() };
+    let mut told = Vec::new();
+    let count = |n: usize| if n == 1 { "a pinned session".to_string() } else { format!("{} pinned sessions", n) };
+    if gone.back > 0 {
+        told.push(format!("Claude Code had deleted {}: put back", count(gone.back)));
+    }
+    if let Some(e) = &gone.failed {
+        told.push(format!("A pinned session Claude Code has deleted can't be put back: {}", e));
+    }
+    if gone.let_go > 0 {
+        told.push(format!(
+            "Claude Code had deleted {}. Your organization's settings say how long they're kept, so sessy's own went to its trash for {} days",
+            count(gone.let_go),
+            trash::KEEP_DAYS
+        ));
+    }
+
+    if gone.held > 0 {
+        told.push(format!(
+            "Claude Code had deleted {}: not put back, as your organization's settings may have a rule for it and sessy can't tell. Kept in {}",
+            count(gone.held),
+            keep.root().display()
+        ));
+    }
+
+    if cli.json {
+        let asked = (!gone.unsure.is_empty())
+            .then(|| format!("{} deleted, not by sessy: start it to say what to do", count(gone.unsure.len())));
+        let problems = pins_moved.err().into_iter().chain(pins_problem).chain(told).chain(asked);
+        problems.for_each(|p| eprintln!("sessy: {}", p));
+        let mut sessions = read_index(&index, cli.rebuild_index);
+        sessions.retain(&wanted);
+        let mut app = App::new(sessions, false, pins, Default::default());
+        app.keep = Some(keep);
+        app.scope_root = std::env::current_dir().ok().map(|cwd| project_root(&cwd));
+        if cli.all || cli.project.is_some() {
+            app.scope = Scope::All;
+        }
+        app.live = live::scan(&live::sessions_dir());
+        return write_out(json_list(&app, &retention).as_bytes());
+    }
+
     // List what the last run knew right away; what's new since is read in
     // the background and the list follows (`follow_index`). Most starts are
     // done with that before anyone would notice, so give them the chance.
     let upgraded = index.is_from_an_older_version();
     let cached = if cli.rebuild_index { None } else { index.cached() };
     let had_cache = cached.is_some();
-    let mut indexer = index::Indexer::start(index, cli.rebuild_index);
+    let mut indexer = index::Indexer::start(index.clone(), cli.rebuild_index);
     let first = indexer.wait(Duration::from_millis(100)).or(cached);
     let (mut sessions, tc, index_error) =
         first.map(|u| (u.sessions, u.text, u.error)).unwrap_or_default();
     sessions.retain(&wanted);
-
-    let pins_file = bookmarks::bookmarks_path();
-    let (pins, pins_problem) = bookmarks::load(&pins_file);
 
     // Run TUI
     let (cfg, cfg_warning) = config::load();
     let mut app = App::new(sessions, cli.print, pins, tc);
     app.bookmarks_file = Some(pins_file);
     app.trash_dir = Some(trash::trash_dir());
+    app.keep = Some(keep);
+    app.ask_about(gone.unsure);
+    app.retention = Some(retention);
+    app.claude_dir = Some(index::claude_config_dir());
     trash::prune();
     app.live_dir = Some(live::sessions_dir());
     app.enable_as_written();
@@ -134,6 +201,7 @@ fn main() -> io::Result<()> {
         .chain(pins_problem)
         .chain(index_error.map(|e| index_error_status(&e)))
         .chain(cfg_warning)
+        .chain(told)
         .collect();
     if !warnings.is_empty() {
         app.notice = Some(warnings.join(" · "));
@@ -142,7 +210,10 @@ fn main() -> io::Result<()> {
             "New: Enter resumes with normal permissions, L skips them (config: enter = \"yolo\")".to_string(),
         );
     }
-    let mut feed = IndexFeed { indexer, waiting: None, since: Instant::now(), wanted: &wanted };
+    if !indexer.running() {
+        index_is_read(&mut app);
+    }
+    let mut feed = IndexFeed { index, indexer, waiting: None, since: Instant::now(), wanted: &wanted };
 
     discard_type_ahead();
 
@@ -164,6 +235,9 @@ fn main() -> io::Result<()> {
     if feed.indexer.running() {
         feed.indexer.stop(Duration::from_millis(500));
     }
+    if let Some(done) = app.finish_keeping(Duration::from_secs(2)) {
+        eprintln!("sessy: {}", done);
+    }
     if let Some(signal) = signals.end() {
         screen::Signals::die(signal);
     }
@@ -172,6 +246,60 @@ fn main() -> io::Result<()> {
     // Handle post-TUI actions
     let code = handle_post_tui_action(&app);
     std::process::exit(code);
+}
+
+/// Print `bytes`; whoever reads them may stop early (`| head`).
+fn write_out(bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut out = io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        done => done,
+    }
+}
+
+/// The sessions in scope as a JSON array, one a line. Fields are only ever
+/// added: scripts read this.
+fn json_list(app: &App, retention: &retention::Retention) -> String {
+    let now = unix_now();
+    let date = |secs: i64| jiff::Timestamp::from_second(secs).ok().map(|t| t.to_string());
+    let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let rows: Vec<String> = app
+        .sessions
+        .iter()
+        .filter(|s| app.in_scope(s))
+        .map(|s| {
+            let live = app.live.get(&s.id);
+            let pinned = app.bookmarks.contains(&s.id);
+            let kept = app.is_kept(s);
+            serde_json::json!({
+                "id": s.id,
+                "project": some(&s.project),
+                "cwd": some(&s.cwd),
+                "branch": some(&s.branch),
+                "name": some(&s.name),
+                "first_message": some(&s.title),
+                "last_message": some(&s.last_message),
+                "last_active": date(s.timestamp),
+                "duration_secs": s.duration_secs,
+                "messages": s.message_count,
+                "size": s.file_size,
+                "cost_usd": (s.cost > 0.0).then_some(s.cost),
+                "pinned": pinned,
+                "headless": s.headless,
+                "open": live.is_some(),
+                "busy": live.is_some_and(|l| l.busy),
+                "deleted_in_days": retention.days_left(s, now).filter(|_| !kept),
+                "tickets": s.tickets,
+                "pull_requests": s.prs.iter().map(|pr| &pr.url).collect::<Vec<_>>(),
+                "changed_files": s.changed_files,
+                "claude_version": some(&s.cc_version),
+                "transcript": s.file_path,
+            })
+            .to_string()
+        })
+        .collect();
+    if rows.is_empty() { "[]\n".to_string() } else { format!("[\n{}\n]\n", rows.join(",\n")) }
 }
 
 fn unix_now() -> i64 {
@@ -183,6 +311,7 @@ fn unix_now() -> i64 {
 
 /// What the background index finds, on its way to the list.
 struct IndexFeed<'a> {
+    index: index::Index,
     indexer: index::Indexer,
     /// Came in while the list couldn't change.
     waiting: Option<index::Update>,
@@ -195,6 +324,10 @@ impl IndexFeed<'_> {
     /// Bring the list up to date with the index. Returns whether to redraw.
     fn follow(&mut self, app: &mut App) -> bool {
         let mut dirty = false;
+        if app.reread && !self.indexer.running() {
+            app.reread = false;
+            self.indexer = index::Indexer::start(self.index.clone(), false);
+        }
         if let Some(update) = self.indexer.poll() {
             if update.error.is_some() {
                 // The text shown until now was never saved, so another
@@ -202,6 +335,19 @@ impl IndexFeed<'_> {
                 app.text_cache = Default::default();
             }
             self.waiting = Some(update);
+        }
+        let (kept_all, note) = app.kept_all();
+        dirty |= kept_all;
+        if let Some(note) = note {
+            app.notice = Some(app.notice.take().map_or(note.clone(), |notice| format!("{}. {}", notice, note)));
+        }
+        if app.announce && !app.is_keeping() {
+            app.announce = false;
+            let quiet = app.status_message.is_none() && app.notice.is_none();
+            if quiet && !retention::said_today() && app.announce_ending() {
+                retention::say_no_more_today();
+                dirty = true;
+            }
         }
         let indexing = self.indexer.running().then(|| self.indexer.progress.percent());
         if indexing != app.indexing {
@@ -222,6 +368,7 @@ impl IndexFeed<'_> {
         app.undo_widening();
         if update.finished {
             app.widen_scope_if_empty();
+            index_is_read(app);
         }
         if let Some(e) = update.error {
             app.set_status(index_error_status(&e));
@@ -229,6 +376,13 @@ impl IndexFeed<'_> {
         preview::request_preview(app);
         true
     }
+}
+
+/// The list is complete: keep the pinned ones, and once a day say how many
+/// Claude Code is about to delete.
+fn index_is_read(app: &mut App) {
+    app.keep_pinned();
+    app.announce = true;
 }
 
 fn index_error_status(e: &str) -> String {
@@ -416,6 +570,9 @@ fn run_purge(sessions: &[session::SessionMeta], index: &index::Index) -> io::Res
                 if companion.is_dir() {
                     std::fs::remove_dir_all(&companion).ok();
                 }
+                if !s.has_copy() {
+                    trash::remove_traces(&index::claude_config_dir(), &s.id, None);
+                }
                 deleted += 1;
             }
         }
@@ -443,6 +600,10 @@ fn handle_post_tui_action(app: &App) -> i32 {
             let Some(session) = resolve(idx) else {
                 return 1;
             };
+            // (Pinned, and deleted by Claude Code while sessy was open.)
+            if let Some(keep) = &app.keep {
+                let _ = keep.bring_back(&session.file_path);
+            }
             if !session.cwd.is_empty() {
                 let cwd_path = Path::new(&session.cwd);
                 if cwd_path.is_dir() {
@@ -515,6 +676,9 @@ fn run_event_loop(
     loop {
         if signals.end().is_some() {
             break;
+        }
+        if std::mem::take(&mut app.suspend) {
+            signals.stop_soon();
         }
         dirty |= signals.stop_if_asked(screen, terminal)?;
         dirty |= feed.follow(app);
@@ -727,7 +891,7 @@ fn latin_key(c: char) -> char {
 /// `key` as a command: what a Greek or Russian layout types is taken for the
 /// key it's on. Text for an input stays as typed.
 fn command_key(app: &App, mut key: KeyEvent) -> KeyEvent {
-    let asking = app.confirm_delete || app.confirm_resume.is_some() || app.show_help;
+    let asking = app.asking() || app.show_help;
     let typing = !asking && matches!(app.focus, Focus::Search | Focus::PreviewSearch | Focus::Rename);
     if let KeyCode::Char(c) = key.code
         && (!typing || has_command_modifier(&key))
@@ -744,9 +908,16 @@ fn is_yes(key: &KeyEvent) -> bool {
 
 fn handle_key(app: &mut App, key: KeyEvent) {
     let key = command_key(app, key);
-    // It's been read by now.
-    app.notice = None;
+    // It's been read by now, unless a prompt was in its place.
+    if !app.asking() {
+        app.notice = None;
+    }
     // Ctrl+C quits from anywhere, as in every other terminal program.
+    if key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::CONTROL {
+        // (A shell waiting for `$(sessy --print)` would wait forever.)
+        app.suspend = !app.print_mode;
+        return;
+    }
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         app.action = AppAction::Quit;
         return;
@@ -772,6 +943,19 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         } else {
             app.confirm_resume = None;
         }
+        return;
+    }
+
+    // Pinned sessions that are gone: put back, let go, or ask another time.
+    if !app.ask_gone.is_empty() {
+        use app::GoneAnswer::{LetGo, PutAllBack, PutBack};
+        app.settle_gone(match key.code {
+            _ if has_command_modifier(&key) => None,
+            KeyCode::Char('y' | 'Y') => Some(PutBack),
+            KeyCode::Char('a' | 'A') if app.ask_gone.len() > 1 => Some(PutAllBack),
+            KeyCode::Char('n' | 'N') => Some(LetGo),
+            _ => None,
+        });
         return;
     }
 
@@ -834,10 +1018,11 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
     }
 
     // Open prompts: a click cancels, like any key but `y`.
-    if app.confirm_delete || app.confirm_resume.is_some() {
+    if app.asking() {
         if down {
             app.confirm_delete = false;
             app.confirm_resume = None;
+            app.settle_gone(None);
         }
         return;
     }
@@ -946,7 +1131,8 @@ fn is_paste_key(key: &KeyEvent) -> bool {
 fn handle_paste(app: &mut App, text: &str) {
     // An open prompt takes the paste as its next input, like any key: it
     // isn't `y`, so a pending delete is cancelled.
-    if app.confirm_delete || app.show_help || app.confirm_resume.is_some() {
+    if app.asking() || app.show_help {
+        app.settle_gone(None);
         app.confirm_delete = false;
         app.show_help = false;
         app.confirm_resume = None;

@@ -2,7 +2,7 @@ use crate::app::{App, Density, Focus, Scope, Snippet, SnippetPart, ViewMode};
 use crate::dates::{self, Date};
 use crate::input::TextInput;
 use crate::parser::Speaker;
-use crate::session::{format_duration, format_file_size, size_category, SessionMeta};
+use crate::session::{format_cost, format_duration, format_file_size, size_category, SessionMeta};
 use crate::terms::Terms;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -42,8 +42,10 @@ fn strip_colors(buffer: &mut ratatui::buffer::Buffer) {
 fn chrome_rows(app: &App, size: Rect) -> (u16, u16) {
     let typing = matches!(app.focus, Focus::Search | Focus::Rename);
     let search = if size.height >= 8 || (typing && size.height >= 4) { 3 } else { 0 };
-    let asking = app.confirm_delete || app.confirm_resume.is_some();
+    let asking = app.asking();
     let bar = match &app.notice {
+        // What it's about, and the keys.
+        _ if !app.ask_gone.is_empty() && !app.confirm_delete && size.height >= 6 => 2,
         Some(notice) if !asking && size.height >= 12 => {
             wrap_text(notice, notice_width(size)).len().clamp(1, 4) as u16
         }
@@ -442,14 +444,22 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 format!(" · {}", msgs)
             };
+            if let Some(cost) = format_cost(session.cost) {
+                msgs_str.push_str(&format!(" · {}", cost));
+            }
             if session.headless {
                 msgs_str.push_str(" · headless");
             }
+            let end_str = match app.ends_soon(session) {
+                None => String::new(),
+                Some(0) => " · deleted by Claude Code soon".to_string(),
+                Some(days) => format!(" · deleted in {} d", days),
+            };
             let mut pr_str = pr_badge(session)
                 .map(|b| format!(" · {}", b))
                 .unwrap_or_default();
             let used = |c: &str, m: &str, p: &str| {
-                dur_str.width() + size_str.width() + c.width() + m.width() + p.width()
+                dur_str.width() + size_str.width() + c.width() + m.width() + p.width() + end_str.width()
             };
             if used(&cat_str, &msgs_str, &pr_str) > max_width {
                 cat_str.clear();
@@ -475,6 +485,7 @@ fn draw_session_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 ),
                 Span::styled(msgs_str, st.dim),
                 Span::styled(pr_str, Style::default().fg(Color::Magenta)),
+                Span::styled(end_str.clone(), Style::default().fg(Color::Yellow)),
             ];
             line2_spans.extend(highlight_spans(&title_str, hl, st.dim, match_style));
             lines.push(Line::from(line2_spans));
@@ -1277,7 +1288,7 @@ fn draw_status_bar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // A pending prompt outranks everything: it's waiting for the next key,
     // and only counts a `y` once it's been seen.
-    if (app.confirm_delete || app.confirm_resume.is_some()) && area.height > 0 && area.width >= PROMPT_WIDTH {
+    if app.asking() && area.height > 0 && area.width >= PROMPT_WIDTH {
         app.prompt_seen = true;
     }
     let app: &App = app;
@@ -1350,6 +1361,54 @@ fn draw_status_bar(frame: &mut Frame, app: &mut App, area: Rect) {
             Paragraph::new(line).style(on(Color::Reset, Color::Yellow)),
             area,
         );
+        return;
+    }
+
+    if !app.ask_gone.is_empty() {
+        let warn = on(Color::Black, Color::Yellow).add_modifier(Modifier::BOLD);
+        let hint = on(Color::Black, Color::Yellow);
+        let all = app.ask_gone.len() > 1;
+        let mut keys = vec![
+            Span::styled(" y ", warn),
+            Span::styled("put it back  ", hint),
+            Span::styled("n ", warn),
+            Span::styled("to the trash  ", hint),
+        ];
+        if all {
+            keys.extend([Span::styled("a ", warn), Span::styled("put all back  ", hint)]);
+        }
+        keys.extend([Span::styled("any other key ", warn), Span::styled("ask next time", hint)]);
+        let before = app.settled.count();
+        let which = if all || before > 0 {
+            format!(" ({} of {})", before + 1, before + app.ask_gone.len())
+        } else {
+            String::new()
+        };
+        let (kind, name, project) = match &app.asked {
+            Some(s) => {
+                let kind = if app.bookmarks.contains(&s.id) { "Pinned session" } else { "Session" };
+                (kind, s.display_name(), format!(" of {}", s.project))
+            }
+            None => ("Session", "", String::new()),
+        };
+        // The name is what gets cut, and the project goes before that.
+        let start = format!(" GONE, not by sessy{}: {} ", which, kind);
+        let room = (area.width as usize).saturating_sub(start.width() + 3);
+        let named = truncate_width(name, room.max(8));
+        let mut what = format!("\"{}\"", named);
+        if what.width() + project.width() <= room {
+            what.push_str(&project);
+        }
+        let about = Line::from(vec![Span::styled(start, warn), Span::styled(what, hint)]);
+        let lines = if area.height > 1 {
+            vec![about, Line::from(keys)]
+        } else {
+            keys.insert(0, Span::styled(" GONE", warn));
+            keys.push(Span::raw(" "));
+            keys.extend(about.spans);
+            vec![Line::from(keys)]
+        };
+        frame.render_widget(Paragraph::new(lines).style(on(Color::Reset, Color::Yellow)), area);
         return;
     }
 
@@ -1540,11 +1599,11 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("p", "print session id and exit"),
                 ("/", "search titles, files, tickets, full text"),
                 ("⌘V  Ctrl+V", "search for the pasted text"),
-                ("s", "sort: date · size · duration · messages"),
+                ("s", "sort: date · size · duration · messages · cost"),
                 ("a", "scope: this project ↔ all projects"),
                 ("1-4  0", "size filter: quick…massive / clear"),
                 ("H", "show / hide headless runs (claude -p, SDK)"),
-                ("b", "pin to top"),
+                ("b", "pin: on top, and kept when Claude Code deletes old ones"),
                 ("r", "rename (same as Claude Code's /rename)"),
                 ("o", "open the linked pull request"),
                 ("e", "export as markdown"),
@@ -1577,6 +1636,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("is:open", "open in a running Claude Code"),
                 ("is:pinned  is:pr", "pinned / has a linked pull request"),
                 ("is:headless", "run by a script (claude -p, SDK)"),
+                ("is:expiring", "deleted by Claude Code within 7 days"),
                 ("after:7d", "active in the last 7 days (h d w m, or a date)"),
                 ("before:2026-10-01", "last active before that day"),
                 ("on:today", "active that day (today, yesterday, a date)"),
@@ -1588,6 +1648,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &mut App) {
                 ("Esc", "back: clear search → list → quit"),
                 ("z", "zoom: one pane at a time, full width"),
                 ("mouse", "with --mouse: wheel, click, double-click resumes"),
+                ("Ctrl+Z", "back to the shell; fg returns"),
                 ("q  Ctrl+C", "quit"),
             ],
         ),
@@ -2268,6 +2329,33 @@ mod tests {
         let row = screen.lines().find(|l| l.contains("▸")).unwrap();
         assert!(row.contains("▸ ●"), "got {:?}", row);
         assert!(screen.contains("● open elsewhere"));
+    }
+
+    #[test]
+    fn test_what_is_gone_is_asked_about_by_name() {
+        let mut app = sessions(1);
+        app.asked = Some(Box::new(SessionMeta {
+            name: "the plan for the garden".into(),
+            project: "garden".into(),
+            ..Default::default()
+        }));
+        for (gone, w, h) in [(1, 140, 30), (1, 80, 24), (3, 80, 24), (3, 60, 10), (3, 30, 5), (3, 20, 1), (3, 12, 4)] {
+            app.ask_gone = vec!["/kept/-p/x.jsonl".into(); gone];
+            app.prompt_seen = false;
+            let screen = render(&mut app, w, h);
+            let last: Vec<&str> = screen.lines().skip(h.saturating_sub(2).into()).collect();
+            assert_eq!(app.prompt_seen, w >= 20, "{}x{}", w, h);
+            if w >= 60 {
+                assert!(last[0].contains("GONE, not by sessy") && last[0].contains("\"the plan"), "{:?}", last);
+                assert!(last[1].contains("y put it back  n to the trash"), "{:?}", last);
+                assert_eq!((last[0].contains("(1 of 3)"), last[1].contains("a put all back")), (gone == 3, gone == 3));
+            } else if w >= 30 {
+                assert!(last[1].contains("GONE y put it back"), "{:?}", last);
+            }
+            if w == 80 {
+                assert!(last[0].contains("the garden\" of garden") && last[1].contains("ask next time"), "{:?}", last);
+            }
+        }
     }
 
     #[test]

@@ -535,6 +535,10 @@ pub struct ScanResult {
     pub recap: String,
     /// All of it ran without anyone at the keyboard (`claude -p`, the SDK).
     pub headless: bool,
+    /// Last used in Claude Desktop.
+    pub desktop: bool,
+    /// What it cost in US dollars, as Claude Code counts it.
+    pub cost: f64,
 }
 
 /// The fields any entry can carry, read without building the rest of it:
@@ -583,7 +587,7 @@ impl Common {
         match self.kind.as_deref() {
             Some(
                 "user" | "assistant" | "system" | "ai-title" | "custom-title" | "permission-mode"
-                | "file-history-snapshot" | "file-history-delta" | "pr-link",
+                | "file-history-snapshot" | "file-history-delta" | "pr-link" | "cost-state",
             ) => true,
             // Only the prompts typed while Claude was busy.
             Some("attachment") => memchr::memmem::find(line, b"queued_command").is_some(),
@@ -609,6 +613,7 @@ struct More {
     changed_files: Vec<String>,
     pr: Option<PrLink>,
     recap: Option<String>,
+    cost: Option<(i64, f64)>,
     /// What to call a session with nothing but command noise.
     noise_title: Option<String>,
     prompt: Option<Prompt>,
@@ -667,6 +672,11 @@ pub fn digest(line: &[u8], text: &mut String) -> Option<Digest> {
                 number,
                 url: string("prUrl").unwrap_or("").to_string(),
             });
+        }
+        Some("cost-state") => {
+            let total = entry.get("totalCostUSD").and_then(|c| c.as_f64()).filter(|c| c.is_finite() && *c >= 0.0);
+            let since = entry.get("startTime").and_then(|t| t.as_i64()).unwrap_or(0);
+            more.cost = total.map(|total| (since, total));
         }
         Some("system") => more.recap = recap_text(&entry).map(|r| one_line(&r, 1000)),
         Some("user") => {
@@ -745,6 +755,12 @@ pub struct Scanner {
     headless: bool,
     /// Some of it ran in a Claude Code someone was using.
     interactive: bool,
+    /// The latest of it ran in Claude Desktop.
+    desktop: bool,
+    /// What it cost (its subagents included): since when it was counted,
+    /// and the last total. Resuming goes on with a count; now and then a
+    /// new one is started.
+    costs: Vec<(i64, f64)>,
 }
 
 impl Scanner {
@@ -762,6 +778,7 @@ impl Scanner {
             } else {
                 self.interactive = true;
             }
+            self.desktop = is_desktop(entrypoint);
         }
         if let Some(branch) = common.branch
             && branch != self.last_branch
@@ -816,6 +833,12 @@ impl Scanner {
             self.tickets.insert(format!("#{}", pr.number));
             if !self.prs.iter().any(|p| p.number == pr.number && p.url == pr.url) {
                 self.prs.push(pr);
+            }
+        }
+        if let Some((since, total)) = more.cost {
+            match self.costs.iter_mut().find(|(s, _)| *s == since) {
+                Some((_, known)) => *known = total,
+                None => self.costs.push((since, total)),
             }
         }
         if more.reply {
@@ -892,8 +915,16 @@ impl Scanner {
             prs: self.prs.clone(),
             recap: self.recap.clone(),
             headless: self.headless && !self.interactive,
+            desktop: self.desktop,
+            cost: self.costs.iter().map(|(_, total)| total).sum(),
         })
     }
+}
+
+/// Whether an `entrypoint` is Claude Desktop's or Cowork's, which Claude
+/// Code's cleanup treats differently.
+pub fn is_desktop(entrypoint: &str) -> bool {
+    entrypoint.contains("desktop") || entrypoint.contains("cowork") || entrypoint == "local-agent"
 }
 
 /// Whether `line`, the last of a file and without a newline, is whole: a
@@ -1957,6 +1988,21 @@ mod tests {
         let lines = read_conversation(&path, &mut tail).lines;
         assert_eq!(lines.iter().filter(|(s, _)| *s == Speaker::Day).count(), 2);
         assert_eq!(tail.rewound(), [2..3, 4..7], "one part, the rule in it included");
+    }
+
+    #[test]
+    fn a_sessions_cost_is_the_last_of_each_count() {
+        let cost = |since: u64, total: Value| serde_json::json!({"type": "cost-state", "startTime": since, "totalCostUSD": total});
+        let entries = [
+            prompt("1", None, "start"),
+            cost(1, 0.5.into()),
+            cost(1, 2.25.into()),
+            cost(1, "a lot".into()),
+            // Counted from zero again.
+            cost(2, 1.5.into()),
+        ];
+        let (_dir, path) = written(&entries);
+        assert_eq!(scan_session(&path).unwrap().cost, 3.75);
     }
 
     #[test]

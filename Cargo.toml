@@ -1,6 +1,6 @@
 [package]
 name = "sessy"
-version = "1.7.1"
+version = "1.8.0"
 edition = "2024"
 rust-version = "1.88"
 description = "TUI session manager for Claude Code — browse, search, preview, and resume conversations"
@@ -37,13 +37,26 @@ toml = "1.2"
 unicode-width = "0.2"
 unicode-segmentation = "1.14"
 unicode-normalization = "0.1.26"
+clap_complete = "4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 signal-hook = "0.3"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 tempfile = "3"
+
+# `cargo binstall sessy` takes the binaries of the GitHub release.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [profile.release]
 lto = true

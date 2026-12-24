@@ -155,6 +155,7 @@ impl Screen {
 pub struct Signals {
     end: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    whole_job: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(unix)]
@@ -171,7 +172,7 @@ impl Signals {
             let _ = signal_hook::flag::register_usize(signal, Arc::clone(&end), signal as usize);
         }
         let _ = signal_hook::flag::register(SIGTSTP, Arc::clone(&stop));
-        Self { end, stop }
+        Self { end, stop, whole_job: AtomicBool::new(false) }
     }
 
     /// The signal asking sessy to end, once there's one.
@@ -182,14 +183,46 @@ impl Signals {
         }
     }
 
-    /// Stop, if asked to since the last call (`kill -TSTP`), with the
+    /// Ctrl+Z was pressed: a key like any other in raw mode, so it's sessy
+    /// that has to stop, and the whole job with it as the terminal does it (a
+    /// script may have started it). Not where no shell gave it a job of its
+    /// own (a window with only sessy in it): nothing would continue it.
+    pub fn stop_soon(&self) {
+        // SAFETY: no pointers.
+        if unsafe { libc::getpgrp() != libc::getsid(0) } {
+            self.whole_job.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Stop the others of sessy's job.
+    fn stop_the_others() {
+        // SAFETY: valid, zeroed structs; what was set is set again. 0 is
+        // sessy's own process group.
+        unsafe {
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            let mut before: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGTSTP, &ignore, &mut before) == 0 {
+                libc::kill(0, libc::SIGTSTP);
+                libc::sigaction(libc::SIGTSTP, &before, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Stop, if asked to since the last call (Ctrl+Z, `kill -TSTP`), with the
     /// terminal given back until sessy is continued. Returns whether it did;
     /// `terminal` starts out empty then.
     pub fn stop_if_asked(&self, screen: &Screen, terminal: &mut Terminal) -> io::Result<bool> {
         if !self.stop.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Ok(false);
         }
+        // First: once the shell has the terminal back, touching it from the
+        // background would stop sessy halfway.
         screen.leave();
+        if self.whole_job.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            Self::stop_the_others();
+        }
         let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP);
         screen.enter()?;
         // (Its `clear` asks where the cursor is, and fails without an answer.)
@@ -217,6 +250,8 @@ impl Signals {
     pub fn end(&self) -> Option<i32> {
         None
     }
+
+    pub fn stop_soon(&self) {}
 
     pub fn stop_if_asked(&self, _: &Screen, _: &mut Terminal) -> io::Result<bool> {
         Ok(false)

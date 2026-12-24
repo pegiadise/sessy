@@ -6,19 +6,19 @@ Claude Code stores thousands of session files as JSONL — `sessy` gives you ins
 
 ## Install
 
-If you don't have Rust installed:
+With Rust 1.88 or later:
 
 ```
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo install sessy --locked
 ```
 
-Then:
+`cargo binstall sessy` takes the finished binary instead of building it. The binaries for macOS, Linux and Windows are on the [releases page](https://github.com/pegiadise/sessy/releases) too.
+
+Shell completions, for zsh, bash, fish, PowerShell or Elvish:
 
 ```
-cargo install sessy
+sessy --completions zsh > ~/.zfunc/_sessy   # any folder in $fpath
 ```
-
-Requires Rust 1.88+.
 
 ## Usage
 
@@ -28,6 +28,7 @@ sessy --all        # Browse all sessions across all projects
 sessy --project X  # Only projects whose name contains X (searches all projects)
 sessy --recent 7d  # Only show last 7 days (supports: 1h, 7d, 2w, 1m)
 sessy --print      # Pick a session and print its ID to stdout
+sessy --json       # List the sessions as JSON (combines with --all / --project / --recent)
 sessy --mouse      # Mouse support (also config `mouse = true`)
 sessy --rebuild-index  # Read every session again, ignoring the cache
 sessy --purge      # Delete all sessions < 15 KB (subagents included) and
@@ -39,6 +40,13 @@ sessy --purge      # Delete all sessions < 15 KB (subagents included) and
 "The current project" is the enclosing git checkout (or the launch directory outside a repo) and everything below it, so launching from `repo/src` still finds sessions started at `repo/`, and a worktree under `repo/.worktrees/` counts too.
 
 Scripting: `id=$(sessy --print) && claude --resume "$id"` — `--print` exits 1 when you quit without picking.
+
+`--json` prints an array with one session a line, newest first, headless ones included. What this month's sessions cost, by project:
+
+```
+sessy --json --all --recent 1m |
+  jq 'group_by(.project) | map({project: .[0].project, usd: (map(.cost_usd // 0) | add)})'
+```
 
 Sessions are read from `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects`).
 
@@ -61,11 +69,11 @@ Press `?` in the app for the full list.
 | `p` | Print session ID to stdout and exit |
 | `/` | Search (title, name, project, branch, changed files, tickets/PR numbers, the whole conversation: what you typed, Claude's replies and thinking, tool input and output, and what its subagents did). Case and accents don't matter: `οδος` finds `Οδός`, `cafe` finds `Café`. Exact matches (the whole query as whole words; a `/` doesn't end a word, so part of a longer URL or path is partial) come first with the match highlighted; partial matches follow below a divider |
 | `⌘V` / `Ctrl+V` | Search for the pasted text right away (replaces the current query) |
-| `s` | Cycle sort: date → size → duration → messages (while searching: relevance → date → …) |
+| `s` | Cycle sort: date → size → duration → messages → cost (while searching: relevance → date → …) |
 | `1` `2` `3` `4` | Filter by size: quick / medium / deep / massive (`0` clears) |
 | `a` | Toggle scope: current project ↔ all projects |
 | `H` | Show / hide [headless runs](#headless-runs) |
-| `b` | Pin / unpin (pinned sessions sort to the top) |
+| `b` | Pin / unpin (pinned sessions sort to the top, and [outlive Claude Code's cleanup](#old-sessions)) |
 | `r` | Rename — writes the same entry as Claude Code's `/rename`, so `claude --resume` shows it too |
 | `o` | Open the pull request linked to the session |
 | `e` | Export session as markdown |
@@ -78,6 +86,7 @@ Press `?` in the app for the full list.
 | `T` | Toggle tool-use activity in the preview |
 | `Tab` / `→` | Focus the preview pane |
 | `Esc` | Clear the search (then the size filter); with neither, quit |
+| `Ctrl+Z` | Back to the shell; `fg` returns |
 | `q` / `Ctrl+C` | Quit |
 
 ### Search input
@@ -101,6 +110,7 @@ Filters narrow the list and combine with search words: `auth bug project:web is:
 | `is:open` | open in a running Claude Code right now |
 | `is:pinned` / `is:pr` | pinned / with a linked pull request |
 | `is:headless` | run by a script, not a person (see [Headless runs](#headless-runs)) |
+| `is:expiring` | that Claude Code deletes within 7 days (see [Old sessions](#old-sessions)) |
 | `after:7d` (or `since:`) | active in the last 7 days (`h`, `d`, `w`, `m`), or since a date: `after:2026-10-01`, `after:today` |
 | `before:2w` | last active before then (same forms) |
 | `on:yesterday` | last active that day (`today`, `yesterday`, `2026-11-10`) |
@@ -127,12 +137,12 @@ Each session shows three lines:
 
 ```
 ▸★● today 14:32   my-app  feat/auth  Add JWT login endpoint
-    1h45m  4.2 MB [medium] · 42 msgs · PR #128  "add login endpoint with JWT"
+    1h45m  4.2 MB [medium] · 42 msgs · $3.18 · PR #128  "add login endpoint with JWT"
     └ left off: "looks good, ship it"
 ```
 
 - **Line 1**: Selection, pin and live indicators, when it was last active (`today 14:32`, a weekday for the past week, then the date), project, branch, session name
-- **Line 2**: Duration, file size with color-coded category, message count, linked PR, first message
+- **Line 2**: Duration, file size with color-coded category, message count, cost, linked PR, first message, and how soon Claude Code deletes it when that's within a week
 - **Line 3**: Last message you sent — where you left off. While searching, it shows where the search matched instead: `└ match: …the text around it…`, as it was written, with the words marked. When the words are far apart in the conversation, each gets its own piece (`… · …`); a hit only in a changed file's path shows `└ file:` and the path, and one in a subagent's work says which: `└ subagent "Review the auth PR": …`
 
 `●` marks a session that's open in a running Claude Code right now (yellow while Claude is working; macOS and Linux). Resuming one asks first: two Claude Code processes on one session interleave their turns. `F` (fork) never asks. One running in the background is opened as it runs.
@@ -142,6 +152,16 @@ Press `v` for compact rows (one line per session, about four times as many on sc
 Terminals narrower than 100 columns show one pane at a time, full width; `Tab` switches between the list and the preview. `z` does the same at any width.
 
 The session name prefers an explicit `/rename` value, falling back to Claude Code's AI-generated title or the session slug. Messages count what you typed, including prompts sent while Claude was still working: slash commands with arguments and messages with pasted images count; tool results, compaction summaries, background-task notifications and messages from other sessions don't. Renaming a session that's open in Claude Code may not last (Claude Code can write its own name back); `/rename` there does.
+
+The cost is what Claude Code itself counted for the session and its subagents, at API prices. With a subscription it's a measure of use, not something you pay. Sessions from versions of Claude Code that didn't record it have none.
+
+### Old sessions
+
+Claude Code deletes a transcript once it hasn't been written to for 30 days (`cleanupPeriodDays` in its settings). It does so without a word. sessy marks the ones with less than a week left (`deleted in 3 d`), says once a day how many there are, and `is:expiring` lists them.
+
+A pinned session is kept: sessy holds on to its transcript under a second name in its state folder (`kept/`), a hard link that takes no extra space, and puts it back at the next start after Claude Code's cleanup has deleted it. When it may have been you, sessy asks first, one session at a time: `y` puts it back, `n` moves it to the trash for 7 days, `a` puts all back, any other key asks again next time. That's when the session was too young for the cleanup, its project's whole folder is gone (`claude purge`), or it's no longer pinned; on Windows it always asks. One you delete in sessy is gone from there too. Where an organization's settings say how long transcripts are kept, sessy keeps none.
+
+The days left go by your own and your organization's settings. A project's settings can say otherwise, and sessy doesn't read those.
 
 ### Headless runs
 
@@ -181,7 +201,7 @@ Optional config at `~/.config/sessy/config.toml` (or `$XDG_CONFIG_HOME/sessy/con
 
 ```toml
 scope = "current"          # "current" (this project) or "all" (every project)
-sort = "date"              # date | size | duration | messages
+sort = "date"              # date | size | duration | messages | cost
 show_tool_activity = false # start with tool-use lines shown in the preview
 enter = "safe"             # "safe" (normal permissions) or "yolo" (--dangerously-skip-permissions)
 headless = "hide"          # "hide" or "show" sessions run by scripts (claude -p, the Agent SDK)
@@ -196,6 +216,8 @@ A missing file means defaults. A value of the wrong type (`mouse = "yes"`) is na
 ## Delete and undo
 
 `d` then `y` deletes a session; `u` brings it back while sessy is still open. Deleted sessions are kept in sessy's state folder (`trash/`) for 7 days before they're removed for good. When the trash can't take one (a full disk), nothing is deleted until you confirm deleting it for good. `--purge` deletes permanently.
+
+What else Claude Code holds of the session goes with it, and comes back with it: subagent transcripts, the snapshots of edited files, task lists, attachments, the debug log. The prompts you typed also stay in Claude Code's `history.jsonl`; `claude purge` clears those for a whole project.
 
 ## Performance
 
@@ -215,7 +237,7 @@ Both are cached in `~/.cache/sessy/` (`~/Library/Caches/sessy/` on macOS): the m
 
 Full conversations are only parsed when you open a preview. The search text is folded (lowercased, accents dropped); a match line looks its piece up in the transcript, in the background, to show it as written. "Last active" is the session's last timestamped entry, not the file's modification time (Claude Code appends bookkeeping long after a conversation ends).
 
-Pins (`bookmarks.json`) and deleted sessions (`trash/`) are kept in the state folder, which cleanup tools leave alone: `~/.local/state/sessy/` on Linux, `~/Library/Application Support/sessy/` on macOS, `%LOCALAPPDATA%\sessy\` on Windows.
+Pins (`bookmarks.json`), the pinned sessions (`kept/`) and deleted ones (`trash/`) are kept in the state folder, which cleanup tools leave alone: `~/.local/state/sessy/` on Linux, `~/Library/Application Support/sessy/` on macOS, `%LOCALAPPDATA%\sessy\` on Windows.
 
 Live sessions come from the files Claude Code keeps for each running process in `~/.claude/sessions/`.
 
@@ -224,5 +246,7 @@ Live sessions come from the files Claude Code keeps for each running process in 
 MIT
 
 ---
+
+Found a security problem? See [SECURITY.md](SECURITY.md).
 
 Built by [agile turtles](https://agileturtles.gr) — see [more tools](https://agileturtles.gr/en/products).

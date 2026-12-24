@@ -4,6 +4,23 @@ All notable changes to sessy. The format follows [Keep a Changelog](https://keep
 
 Each version's section doubles as its GitHub release notes (`scripts/release-notes.sh vX.Y.Z`).
 
+## [1.8.0] - 2026-12-24
+
+### Added
+
+- Pinned sessions outlive Claude Code's cleanup, which deletes transcripts after 30 days. sessy keeps them under a second name that takes no extra space, and puts them back once they've been deleted. When it may have been you who deleted one, it asks first. Where an organization's settings say how long transcripts are kept, it keeps none.
+- Sessions Claude Code deletes within a week say so (`deleted in 3 d`), `is:expiring` lists them, and once a day sessy says how many there are.
+- What each session cost, as Claude Code counted it, subagents included, at API prices. `s` sorts by it.
+- `--json` lists the sessions for scripts.
+- `--completions` prints completions for zsh, bash, fish, PowerShell and Elvish.
+- `Ctrl+Z` goes back to the shell, `fg` returns.
+- Binaries for macOS, Linux and Windows on the releases page, signed with where they were built, for `cargo binstall sessy`.
+
+### Changed
+
+- Deleting a session takes along everything Claude Code holds of it (snapshots of edited files, task lists, attachments, the debug log), and undo brings it all back. `--purge` does it too.
+- The index is read again once after the upgrade.
+
 ## [1.7.1] - 2026-12-22
 
 ### Changed
@@ -285,6 +302,7 @@ Covers 0.2.0 – 0.2.3.
 
 First release (0.1.0 – 0.1.10): a two-pane TUI to browse, search, preview, and resume Claude Code sessions.
 
+[1.8.0]: https://github.com/pegiadise/sessy/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/pegiadise/sessy/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/pegiadise/sessy/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/pegiadise/sessy/compare/v1.5.0...v1.6.0

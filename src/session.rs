@@ -36,6 +36,14 @@ pub struct SessionMeta {
     pub recap: String,
     /// Run without anyone at the keyboard (`claude -p`, the Agent SDK).
     pub headless: bool,
+    /// Last used in Claude Desktop.
+    pub desktop: bool,
+    /// What it cost in US dollars at API prices, subagents included, as
+    /// Claude Code counts it (0: not known, or nothing).
+    pub cost: f64,
+    /// When its transcript was last written to (Unix seconds). Claude Code
+    /// deletes old ones by this.
+    pub modified: i64,
     /// Where its search text is.
     pub text: Vec<Span>,
     pub subagents: Vec<SubagentText>,
@@ -204,6 +212,15 @@ pub fn extract_project_name(cwd: &str, home_dir: &str) -> String {
     rest.to_string()
 }
 
+/// What a session cost, for its row; `None` when there's nothing to say.
+pub fn format_cost(dollars: f64) -> Option<String> {
+    match dollars {
+        d if d < 0.005 => None,
+        d if d < 100.0 => Some(format!("${:.2}", d)),
+        d => Some(format!("${:.0}", d)),
+    }
+}
+
 /// Format file size into human-readable string: "1.2 KB", "34 MB"
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -362,6 +379,12 @@ mod tests {
             take_back(&path, 4, line);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("one\n{}", left));
         }
+    }
+
+    #[test]
+    fn test_format_cost() {
+        let shown = |d| format_cost(d).unwrap_or_default();
+        assert_eq!([shown(0.0), shown(0.004), shown(0.005), shown(12.345), shown(1234.5)], ["", "", "$0.01", "$12.35", "$1234"]);
     }
 
     #[test]

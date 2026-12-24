@@ -25,6 +25,7 @@ pub enum SortMode {
     Size,
     Duration,
     Messages,
+    Cost,
 }
 
 impl SortMode {
@@ -34,6 +35,7 @@ impl SortMode {
             SortMode::Size => "size",
             SortMode::Duration => "duration",
             SortMode::Messages => "messages",
+            SortMode::Cost => "cost",
         }
     }
 
@@ -42,9 +44,17 @@ impl SortMode {
             SortMode::Date => SortMode::Size,
             SortMode::Size => SortMode::Duration,
             SortMode::Duration => SortMode::Messages,
-            SortMode::Messages => SortMode::Date,
+            SortMode::Messages => SortMode::Cost,
+            SortMode::Cost => SortMode::Date,
         }
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -333,6 +343,28 @@ pub struct App {
     /// Where deleted sessions go so they can be restored; `None` deletes
     /// for good (tests).
     pub trash_dir: Option<PathBuf>,
+    /// Claude Code's folder: what it holds of a deleted session elsewhere
+    /// goes too. `None` leaves that (tests).
+    pub claude_dir: Option<PathBuf>,
+    /// Ctrl+Z was pressed: stop, and go on when the shell says so.
+    pub suspend: bool,
+    /// How long Claude Code keeps transcripts; `None` marks none (tests).
+    pub retention: Option<crate::retention::Retention>,
+    /// Keeps pinned sessions past that; `None` keeps none.
+    pub keep: Option<crate::keep::Keep>,
+    /// Sessions gone from Claude Code's folder, maybe on purpose: the kept
+    /// ones, while asking what to do about them, one after the other.
+    pub ask_gone: Vec<PathBuf>,
+    /// The first of them.
+    pub asked: Option<Box<SessionMeta>>,
+    /// What came of the ones before.
+    pub settled: SettledGone,
+    /// At work on what's kept. In the end, how many were replaced.
+    keeping: Option<std::thread::JoinHandle<usize>>,
+    /// There are transcripts back that the index hasn't seen.
+    pub reread: bool,
+    /// To say which sessions end soon, once the pinned ones are kept.
+    pub announce: bool,
     /// Deletes `u` can undo, most recent last.
     pub undo_stack: Vec<DeletedSession>,
     /// Per session (real index): the hit snippet for the current search,
@@ -366,6 +398,52 @@ pub struct App {
     /// Every project is shown because this directory had no sessions.
     widened: bool,
 }
+
+/// An answer about sessions that are gone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GoneAnswer {
+    PutBack,
+    PutAllBack,
+    LetGo,
+}
+
+/// What came of such answers.
+#[derive(Debug, Default)]
+pub struct SettledGone {
+    pub back: usize,
+    pub let_go: usize,
+    /// Another sessy was quicker.
+    pub already: usize,
+    pub failed: Option<String>,
+}
+
+impl SettledGone {
+    pub fn count(&self) -> usize {
+        self.back + self.let_go + self.already + usize::from(self.failed.is_some())
+    }
+
+    fn text(&self) -> String {
+        let sessions = |n: usize| if n == 1 { "1 session".to_string() } else { format!("{} sessions", n) };
+        let mut said = Vec::new();
+        if let Some(e) = &self.failed {
+            said.push(format!("Not everything could be done, sessy asks again next time: {}", e));
+        }
+        if self.back > 0 {
+            said.push(format!("{} put back", sessions(self.back)));
+        }
+        if self.let_go > 0 {
+            said.push(format!("{} moved to sessy's trash for {} days", sessions(self.let_go), crate::trash::KEEP_DAYS));
+        }
+        if self.already > 0 {
+            said.push(format!("{} answered in another sessy", sessions(self.already)));
+        }
+        said.join("; ")
+    }
+}
+
+/// Of a pinned session where an organization says how long they're kept.
+const LET_GO: &str = 
+    "Claude Code had deleted it, and your organization's settings may have a rule for that: what sessy kept went to its trash";
 
 impl App {
     pub fn new(
@@ -445,6 +523,16 @@ impl App {
             live_dir: None,
             confirm_resume: None,
             trash_dir: None,
+            claude_dir: None,
+            suspend: false,
+            retention: None,
+            keep: None,
+            ask_gone: Vec::new(),
+            asked: None,
+            settled: Default::default(),
+            keeping: None,
+            reread: false,
+            announce: false,
             undo_stack: Vec::new(),
             snippets: HashMap::new(),
             snippet_generation: Arc::new(AtomicU64::new(0)),
@@ -588,6 +676,12 @@ impl App {
     /// Sessions opened or closed elsewhere: an `is:open` search must follow.
     /// A prompt or rename is open, aimed at the selected session: nothing
     /// may reshuffle the list under it.
+    /// A prompt is waiting for its answer.
+    pub fn asking(&self) -> bool {
+        self.confirm_delete || self.confirm_resume.is_some() || !self.ask_gone.is_empty()
+    }
+
+    /// The list stays as it is: a prompt or a rename is about its selection.
     pub fn view_frozen(&self) -> bool {
         self.confirm_delete || self.confirm_resume.is_some() || self.focus == Focus::Rename
     }
@@ -844,11 +938,7 @@ impl App {
 
     /// The search box parsed into text and `key:value` filters.
     pub fn query(&self) -> crate::query::Query {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        crate::query::parse(self.search_query.text(), now)
+        crate::query::parse(self.search_query.text(), unix_now())
     }
 
     /// The search has words to match (not only filters): results are ranked
@@ -876,7 +966,7 @@ impl App {
                 .map(|s| {
                     let pinned = self.bookmarks.contains(&s.id);
                     let open = self.live.contains_key(&s.id);
-                    query.filters.iter().all(|f| f.matches(s, pinned, open))
+                    query.filters.iter().all(|f| f.matches(s, pinned, open, self.ends_soon(s).is_some()))
                 })
                 .collect();
             self.filtered_indices.retain(|&i| keep[i]);
@@ -1070,6 +1160,7 @@ impl App {
                     Some(SortMode::Messages) => {
                         sessions[b].message_count.cmp(&sessions[a].message_count)
                     }
+                    Some(SortMode::Cost) => sessions[b].cost.total_cmp(&sessions[a].cost),
                 })
         });
     }
@@ -1094,7 +1185,7 @@ impl App {
         }
     }
 
-    /// Cycle the sort. Search results cycle relevance → date → … → messages
+    /// Cycle the sort. Search results cycle relevance → date → … → cost
     /// → relevance; the browse sort is remembered separately.
     pub fn cycle_sort(&mut self) {
         if !self.text_search_active() {
@@ -1102,7 +1193,7 @@ impl App {
         } else {
             self.search_sort = match self.search_sort {
                 None => Some(SortMode::Date),
-                Some(SortMode::Messages) => None,
+                Some(SortMode::Cost) => None,
                 Some(mode) => Some(mode.next()),
             };
         }
@@ -1123,11 +1214,158 @@ impl App {
         self.rebuild_view_keep_selection();
     }
 
+    /// Days until Claude Code deletes this session, when that's soon. Not
+    /// when it's kept, being pinned, or open.
+    pub fn ends_soon(&self, session: &SessionMeta) -> Option<i64> {
+        let retention = self.retention.as_ref()?;
+        let left = retention.ends_soon(session, unix_now())?;
+        (!self.live.contains_key(&session.id) && !self.is_kept(session)).then_some(left)
+    }
+
+    /// Pinned, and sessy has it for when Claude Code deletes it. (Not yet,
+    /// maybe: to another disk it takes a moment.)
+    pub fn is_kept(&self, session: &SessionMeta) -> bool {
+        self.bookmarks.contains(&session.id) && self.keep.as_ref().is_some_and(|k| k.has(&session.file_path))
+    }
+
+    /// Say how many sessions Claude Code deletes soon.
+    pub fn announce_ending(&mut self) -> bool {
+        let ending = |s: &&SessionMeta| !s.headless && self.ends_soon(s).is_some();
+        let all = self.sessions.iter().filter(ending).count();
+        let here = self.sessions.iter().filter(ending).filter(|s| self.in_scope(s)).count();
+        if all == 0 {
+            return false;
+        }
+        let (count, place, list) = match here {
+            0 => (all, " of other projects", "a and then is:expiring list them"),
+            _ => (here, "", "is:expiring lists them"),
+        };
+        self.set_status(format!(
+            "Claude Code deletes {} old session{}{} within {} days: {}, b pins and keeps one",
+            count,
+            if count == 1 { "" } else { "s" },
+            place,
+            crate::retention::SOON_DAYS,
+            list
+        ));
+        true
+    }
+
+    /// Bring what's kept of the pinned sessions up to date, in the background.
+    pub fn keep_pinned(&mut self) {
+        let Some(keep) = self.keep.clone() else {
+            return;
+        };
+        if self.keeping.as_ref().is_some_and(|k| !k.is_finished()) {
+            return;
+        }
+        let pinned = self.sessions.iter().filter(|s| self.bookmarks.contains(&s.id));
+        let paths: Vec<PathBuf> = pinned.map(|s| s.file_path.clone()).collect();
+        self.keeping = std::thread::Builder::new()
+            .name("keep".to_string())
+            .spawn(move || paths.iter().filter(|path| keep.keep(path).unwrap_or(false)).count())
+            .ok();
+    }
+
+    pub fn is_keeping(&self) -> bool {
+        self.keeping.is_some()
+    }
+
+    /// Once that's done: whether it just was, and what there is to say.
+    pub fn kept_all(&mut self) -> (bool, Option<String>) {
+        match self.keeping.take_if(|k| k.is_finished()) {
+            Some(done) => (true, Self::replaced_note(done.join().unwrap_or(0))),
+            None => (false, None),
+        }
+    }
+
+    fn replaced_note(replaced: usize) -> Option<String> {
+        let which = match replaced {
+            0 => return None,
+            1 => "a pinned session with another. What sessy kept of the old one is".to_string(),
+            n => format!("{} pinned sessions with others. What sessy kept of the old ones is", n),
+        };
+        Some(format!("Something has replaced {} in its trash for {} days", which, crate::trash::KEEP_DAYS))
+    }
+
+    /// sessy is closing: let what's being kept be finished, up to `limit`.
+    pub fn finish_keeping(&mut self, limit: std::time::Duration) -> Option<String> {
+        let start = Instant::now();
+        while self.keeping.as_ref().is_some_and(|k| !k.is_finished()) && start.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.kept_all().1
+    }
+
+    /// Ask about these sessions that are gone.
+    pub fn ask_about(&mut self, gone: Vec<PathBuf>) {
+        self.asked = gone.first().and_then(|kept| crate::index::read_one(kept)).map(Box::new);
+        self.ask_gone = gone;
+        self.prompt_seen = false;
+    }
+
+    /// The answer about the first of the sessions that are gone: put it back,
+    /// or let it go (to the trash). `None`: ask about all that are left
+    /// another time.
+    pub fn settle_gone(&mut self, answer: Option<GoneAnswer>) {
+        let mut gone = std::mem::take(&mut self.ask_gone);
+        if let (Some(answer), Some(keep), true) = (answer, self.keep.clone(), self.prompt_seen) {
+            let now = if answer == GoneAnswer::PutAllBack { gone.len() } else { 1 };
+            for kept in gone.drain(..now.min(gone.len())) {
+                match keep.settle(&kept, answer != GoneAnswer::LetGo) {
+                    Ok(crate::keep::Settled::Back) => {
+                        self.settled.back += 1;
+                        // It was pinned once, and only stays if it is again.
+                        let id = kept.file_stem().and_then(|id| id.to_str()).unwrap_or_default();
+                        if !self.bookmarks.contains(id)
+                            && let Err(e) = self.change_bookmarks(|set| {
+                                set.insert(id.to_string());
+                            })
+                        {
+                            self.settled.failed = Some(e);
+                        }
+                    }
+                    Ok(crate::keep::Settled::Already) => self.settled.already += 1,
+                    Ok(crate::keep::Settled::LetGo) => {
+                        self.settled.let_go += 1;
+                        // The pin is of no more use, unless there's another
+                        // with the ID (listed or not).
+                        let id = kept.file_stem().and_then(|id| id.to_str()).unwrap_or_default();
+                        if !keep.is_anywhere(id) {
+                            self.cleanup_bookmark_for_deleted(id);
+                        }
+                    }
+                    Err(e) => self.settled.failed = Some(e.to_string()),
+                }
+            }
+        } else {
+            gone.clear();
+        }
+        self.ask_about(gone);
+        if self.ask_gone.is_empty() && self.settled.count() > 0 {
+            let settled = std::mem::take(&mut self.settled);
+            self.reread |= settled.back + settled.already > 0;
+            self.set_status(settled.text());
+        }
+    }
+
     pub fn toggle_bookmark(&mut self) {
-        let Some(id) = self.selected_session().map(|s| s.id.clone()) else {
+        let Some((id, transcript)) = self.selected_session().map(|s| (s.id.clone(), s.file_path.clone())) else {
             return;
         };
         let pinned = !self.bookmarks.contains(&id);
+        // While it's still pinned: the kept one may be all that's left.
+        let released = match self.keep.as_ref().filter(|_| !pinned) {
+            Some(keep) => keep.release(&transcript),
+            None => Ok(false),
+        };
+        let let_go = match released {
+            Ok(let_go) => let_go,
+            Err(e) => {
+                self.set_status(format!("Not unpinned: Claude Code has deleted it, and it can't be put back ({})", e));
+                return;
+            }
+        };
         let saved = self.change_bookmarks(|set| {
             if pinned {
                 set.insert(id.clone());
@@ -1135,6 +1373,11 @@ impl App {
                 set.remove(&id);
             }
         });
+        // (Before the list is made: `is:expiring` goes by it.)
+        let kept = match &self.keep {
+            Some(keep) if pinned && saved.is_ok() => keep.keep(&transcript).map(|_| ()),
+            _ => Ok(()),
+        };
         // Re-sort to float bookmarks to top, keeping the cursor on this
         // session. A full rebuild (not just `apply_sort`) so relevance order
         // is recomputed rather than inherited from the pre-pin order.
@@ -1143,7 +1386,11 @@ impl App {
         self.reselect_or_stay(path);
         let done = if pinned { "Pinned" } else { "Unpinned" };
         self.set_status(match saved {
-            Ok(()) => done.to_string(),
+            Ok(()) => match kept {
+                Ok(()) if let_go => format!("Unpinned. {}", LET_GO),
+                Ok(()) => done.to_string(),
+                Err(e) => format!("{}, but Claude Code's cleanup can still delete it: no copy can be kept ({})", done, e),
+            },
             Err(e) => format!("{} only until sessy closes: it can't be saved ({})", done, e),
         });
     }
@@ -1757,17 +2004,25 @@ impl App {
         };
         let id = self.sessions[real_idx].id.clone();
         let path = self.sessions[real_idx].file_path.clone();
+        // (Deleted by Claude Code meanwhile, it's the kept one that goes.)
+        // Where it can't be put back it goes from where it's kept, and stays
+        // away: no undo.
+        let last_one = self.keep.as_ref().and_then(|keep| {
+            let _ = keep.bring_back(&path);
+            keep.last_one(&path).ok().flatten()
+        });
+        let source = last_one.as_ref().unwrap_or(&path);
         // Into the trash. When that can't take it (a full disk), nothing is
         // deleted until the person has been told and asks again.
         let trashed = self
             .trash_dir
             .as_ref()
-            .map(|root| crate::trash::move_to_trash(&path, root, &id));
+            .map(|root| crate::trash::move_to_trash(source, root, &id));
         let for_good = self.no_trash_for.take().as_ref() == Some(&path);
         let slot = match trashed {
             Some(Ok(slot)) => Some(slot),
             Some(Err(e)) if !for_good => {
-                if !path.exists() {
+                if !source.exists() {
                     self.set_status(format!("Delete failed: {}", e));
                     return;
                 }
@@ -1778,23 +2033,35 @@ impl App {
             _ => None,
         };
         if slot.is_none() {
-            if let Err(e) = std::fs::remove_file(&path) {
+            if let Err(e) = std::fs::remove_file(source) {
                 self.set_status(format!("Delete failed: {}", e));
                 return;
             }
-            let companion_dir = path.with_extension("");
+            let companion_dir = source.with_extension("");
             if companion_dir.is_dir() {
                 std::fs::remove_dir_all(&companion_dir).ok();
             }
         }
+        // What else there is of it, unless that's a copy's too (it goes by
+        // ID), or Claude Code is at work with it.
+        let shared = self.sessions[real_idx].has_copy() || self.live.contains_key(&id);
+        if let Some(claude) = self.claude_dir.as_ref().filter(|_| !shared) {
+            crate::trash::remove_traces(claude, &id, slot.as_deref());
+        }
         self.restored.remove(&path);
         self.deleted.insert(path.clone());
-        let undoable = slot.is_some();
+        if let Some(keep) = &self.keep {
+            let trashed = slot.as_ref().zip(path.file_name()).map(|(slot, name)| slot.join(name));
+            keep.forget(&path, trashed.as_deref());
+        }
+        let in_trash = slot.is_some();
+        let ruled = last_one.is_some() && self.keep.as_ref().is_some_and(|keep| !keep.allowed);
+        let undoable = in_trash && !ruled;
         // (Not listed, maybe: `--project` shows only some.)
         let has_copy = self.sessions[real_idx].has_copy();
         let pinned = self.bookmarks.contains(&id);
         let meta = self.sessions.remove(real_idx);
-        if let Some(slot) = slot {
+        if let Some(slot) = slot.filter(|_| undoable) {
             self.undo_stack.push(DeletedSession { meta, pinned, slot });
         }
         self.forget_snippets();
@@ -1825,6 +2092,8 @@ impl App {
         }
         self.set_status(if undoable {
             "Session deleted — u undoes".to_string()
+        } else if in_trash {
+            LET_GO.to_string()
         } else {
             "Session deleted for good".to_string()
         });
@@ -1849,6 +2118,9 @@ impl App {
             self.undo_stack.insert(0, deleted);
             return;
         }
+        if let Some(claude) = &self.claude_dir {
+            crate::trash::restore_traces(&deleted.slot, claude);
+        }
         let path = deleted.meta.file_path.clone();
         self.deleted.remove(&path);
         self.restored.insert(path.clone());
@@ -1861,6 +2133,9 @@ impl App {
         } else {
             Ok(())
         };
+        if let Some(keep) = self.keep.as_ref().filter(|_| deleted.pinned) {
+            let _ = keep.keep(&path);
+        }
         self.sessions.push(deleted.meta);
         self.view_mode = ViewMode::Normal;
         self.recompute_view();
@@ -2941,6 +3216,8 @@ mod search_tests {
         app.cycle_sort();
         app.cycle_sort();
         app.cycle_sort();
+        assert_eq!(app.sort_label(), "cost");
+        app.cycle_sort();
         assert_eq!(app.sort_label(), "relevance");
         // The browse sort is untouched by search sorting.
         assert_eq!(app.sort_mode, SortMode::Date);
@@ -3684,9 +3961,13 @@ mod search_tests {
     #[test]
     fn test_delete_goes_to_trash_and_undo_restores_it() {
         let dir = tempfile::tempdir().unwrap();
+        // (Not in the temp folder itself: next to it are other tests' folders,
+        // and a `b.jsonl` in one is a copy of this.)
+        let project = dir.path().join("projects/-p");
+        std::fs::create_dir_all(&project).unwrap();
         let mut sessions = Vec::new();
         for (i, id) in ["a", "b", "c"].iter().enumerate() {
-            let path = dir.path().join(format!("{}.jsonl", id));
+            let path = project.join(format!("{}.jsonl", id));
             std::fs::write(&path, "{}\n").unwrap();
             let mut s = make_session(id, &format!("name {}", id), "", "p", "main", vec![]);
             s.timestamp = 100 - i as i64;
@@ -3702,14 +3983,14 @@ mod search_tests {
 
         app.delete_selected();
         assert_eq!(app.sessions.len(), 2);
-        assert!(!dir.path().join("b.jsonl").exists());
+        assert!(!project.join("b.jsonl").exists());
         assert!(!app.bookmarks.contains("b"));
         assert_eq!(app.active_status(), Some("Session deleted — u undoes"));
 
         app.move_to_bottom();
         app.undo_delete();
         assert_eq!(app.sessions.len(), 3);
-        assert!(dir.path().join("b.jsonl").is_file());
+        assert!(project.join("b.jsonl").is_file());
         assert!(app.bookmarks.contains("b"), "the pin comes back too");
         assert_eq!(selected_id(&app), "b", "the restored session is selected");
 
@@ -3832,6 +4113,158 @@ mod search_tests {
         assert!(!path.exists());
         assert!(app.sessions.is_empty());
         assert_eq!(app.active_status(), Some("Session deleted for good"));
+    }
+
+    #[test]
+    fn test_pinned_sessions_are_kept_from_claude_codes_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("-p")).unwrap();
+        let mut old = make_session("a", "x", "", "p", "main", vec![]);
+        old.file_path = projects.join("-p/a.jsonl");
+        old.modified = unix_now() - 28 * 86400;
+        std::fs::write(&old.file_path, "{}\n").unwrap();
+        let mut app = App::new(vec![old], false, HashSet::new(), empty_cache());
+        app.trash_dir = Some(dir.path().join("trash"));
+        assert_eq!(app.ends_soon(&app.sessions[0]), None, "not known how long");
+        app.retention = Some(Default::default());
+        app.keep = Some(crate::keep::Keep::new(dir.path().join("kept"), projects, dir.path().join("trash")));
+        assert!(app.ends_soon(&app.sessions[0]).is_some_and(|days| days <= 2));
+        assert!(app.announce_ending());
+        assert!(app.status_message.as_ref().unwrap().0.contains("deletes 1 old session within"));
+        app.search_query = "is:expiring".into();
+        app.apply_search();
+        assert_eq!(app.filtered_indices.len(), 1);
+        let kept = dir.path().join("kept/-p/a.jsonl");
+        app.toggle_bookmark();
+        assert!(kept.exists() && app.filtered_indices.is_empty(), "kept, so not expiring");
+        assert!(!app.announce_ending());
+        app.search_query = "".into();
+        app.apply_search();
+        // Deleted here, it's gone from there too, and an undo keeps it again.
+        app.delete_selected();
+        assert!(!kept.exists());
+        app.undo_delete();
+        assert!(kept.exists());
+        // Deleted by Claude Code while sessy is open, unpinning puts it back.
+        std::fs::remove_file(&app.sessions[0].file_path).unwrap();
+        app.toggle_bookmark();
+        assert!(!kept.exists() && app.sessions[0].file_path.exists());
+        // Without a session of this project, the note says where they are.
+        app.scope = Scope::Current;
+        app.scope_root = Some("/elsewhere".into());
+        app.sessions[0].cwd = "/w".into();
+        assert!(app.announce_ending());
+        assert!(app.status_message.as_ref().unwrap().0.contains("of other projects"));
+    }
+
+    #[test]
+    fn test_sessions_that_are_gone_are_asked_about_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (projects, kept) = (dir.path().join("projects"), dir.path().join("kept/-p"));
+        std::fs::create_dir_all(projects.join("-q")).unwrap();
+        // There's another `b`, which isn't listed.
+        std::fs::write(projects.join("-q/b.jsonl"), "else\n").unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        let ids = ["a", "b", "c", "d"];
+        let path = |id: &str| kept.join(format!("{}.jsonl", id));
+        for id in ids {
+            let prompt = serde_json::json!({"type": "user", "message": {"role": "user", "content": format!("about {}", id)}});
+            std::fs::write(path(id), format!("{}\n", prompt)).unwrap();
+        }
+        let mut app = App::new(vec![], false, ids.iter().map(|id| id.to_string()).collect(), empty_cache());
+        app.keep = Some(crate::keep::Keep::new(dir.path().join("kept"), projects.clone(), dir.path().join("trash")));
+        app.ask_about(ids.iter().map(|id| path(id)).collect());
+        for id in ["a", "b"] {
+            assert_eq!(app.asked.as_ref().unwrap().display_name(), format!("about {}", id));
+            assert!(!app.prompt_seen, "each has to be seen");
+            app.prompt_seen = true;
+            app.settle_gone(Some(GoneAnswer::LetGo));
+        }
+        assert!(!app.bookmarks.contains("a") && app.bookmarks.contains("b"), "that pin is the other's too");
+        app.prompt_seen = true;
+        app.settle_gone(Some(GoneAnswer::PutAllBack));
+        assert!(!app.asking() && app.reread);
+        assert!(projects.join("-p/c.jsonl").exists() && projects.join("-p/d.jsonl").exists());
+        assert_eq!(app.active_status(), Some("2 sessions put back; 2 sessions moved to sessy's trash for 7 days"));
+        app.bookmarks.remove("c");
+        app.ask_about(vec![path("c")]);
+        app.prompt_seen = true;
+        app.settle_gone(Some(GoneAnswer::PutBack));
+        assert!(app.bookmarks.contains("c"), "or it wouldn't be kept any more");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_delete_where_putting_back_fails_can_be_undone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (projects, kept) = (dir.path().join("projects"), dir.path().join("kept/-p/a.jsonl"));
+        std::fs::create_dir_all(projects.join("-p")).unwrap();
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "{}\n").unwrap();
+        let session = SessionMeta { id: "a".into(), file_path: projects.join("-p/a.jsonl"), ..Default::default() };
+        let mut app = App::new(vec![session], false, HashSet::from(["a".to_string()]), empty_cache());
+        app.trash_dir = Some(dir.path().join("trash"));
+        app.keep = Some(crate::keep::Keep::new(dir.path().join("kept"), projects.clone(), dir.path().join("trash")));
+        let mode = |mode| std::fs::set_permissions(projects.join("-p"), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        app.delete_selected();
+        mode(0o755);
+        assert_eq!(app.active_status(), Some("Session deleted — u undoes"));
+        app.undo_delete();
+        assert!(projects.join("-p/a.jsonl").exists() && app.bookmarks.contains("a"));
+    }
+
+    #[test]
+    fn test_deleting_the_last_copy_where_a_rule_forbids_it_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (claude, kept) = (dir.path().join("claude"), dir.path().join("kept/-p/a.jsonl"));
+        let path = claude.join("projects/-p/a.jsonl");
+        std::fs::create_dir_all(claude.join("projects/-p")).unwrap();
+        std::fs::create_dir_all(claude.join("file-history/a")).unwrap();
+        std::fs::write(claude.join("file-history/a/x@v1"), "old").unwrap();
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "{}\n").unwrap();
+        let session = SessionMeta { id: "a".into(), file_path: path.clone(), ..Default::default() };
+        let mut app = App::new(vec![session], false, HashSet::from(["a".to_string()]), empty_cache());
+        app.trash_dir = Some(dir.path().join("trash"));
+        app.claude_dir = Some(claude.clone());
+        let mut keep = crate::keep::Keep::new(dir.path().join("kept"), claude.join("projects"), dir.path().join("trash"));
+        keep.allowed = false;
+        app.keep = Some(keep);
+        app.delete_selected();
+        assert!(!path.exists() && !kept.exists() && !claude.join("file-history/a").exists());
+        assert!(app.sessions.is_empty() && app.bookmarks.is_empty());
+        assert_eq!(app.status_message.as_ref().unwrap().0, LET_GO);
+        app.undo_delete();
+        assert!(!path.exists() && app.sessions.is_empty(), "undo would get around the rule");
+    }
+
+    #[test]
+    fn test_what_to_do_about_pinned_sessions_that_are_gone_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (projects, kept) = (dir.path().join("projects"), dir.path().join("kept/-p/a.jsonl"));
+        std::fs::create_dir_all(&projects).unwrap();
+        let mut app = App::new(vec![], false, HashSet::from(["a".to_string()]), empty_cache());
+        app.trash_dir = Some(dir.path().join("trash"));
+        app.keep = Some(crate::keep::Keep::new(dir.path().join("kept"), projects.clone(), dir.path().join("trash")));
+        for (answer, seen) in [(None, true), (Some(false), false), (Some(true), true), (Some(false), true)] {
+            let _ = std::fs::remove_dir_all(projects.join("-p"));
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, "{}\n").unwrap();
+            app.ask_gone = vec![kept.clone()];
+            app.prompt_seen = seen;
+            app.reread = false;
+            assert!(app.asking() && !app.view_frozen());
+            app.settle_gone(answer.map(|back| if back { GoneAnswer::PutBack } else { GoneAnswer::LetGo }));
+            assert!(!app.asking());
+            let answer = answer.filter(|_| seen);
+            assert_eq!(projects.join("-p/a.jsonl").exists(), answer == Some(true));
+            assert_eq!(app.reread, answer == Some(true));
+            assert_eq!(kept.exists(), answer != Some(false), "kept until it's let go");
+            assert_eq!(app.bookmarks.contains("a"), answer != Some(false));
+        }
     }
 
     #[test]

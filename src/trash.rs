@@ -1,7 +1,8 @@
 //! Deleted sessions are moved here instead of being removed, so a delete can
 //! be undone. Each delete gets its own `<unix-secs>-<session-id>/` folder
-//! holding the transcript and its companion directory; folders older than
-//! `KEEP_DAYS` are pruned at startup.
+//! holding the transcript, its companion directory, and under `traces/` what
+//! else Claude Code had of the session; folders older than `KEEP_DAYS` are
+//! pruned at startup.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,7 +89,7 @@ fn copy_and_remove(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copy a file or folder, dates included: sessions without timestamps are
 /// listed by them, and Claude Code's cleanup goes by them.
-fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     if meta.is_dir() {
         fs::create_dir(to)?;
@@ -178,6 +179,61 @@ pub fn restore(slot: &Path, transcript: &Path) -> std::io::Result<()> {
     // it waits for the prune.
     let _ = fs::remove_dir(slot);
     Ok(())
+}
+
+/// Where Claude Code keeps more of a session, under its ID: snapshots of the
+/// files it edited, task lists, attachments, a debug log. (The prompts in
+/// `history.jsonl` stay: Claude Code writes to that all the time.)
+const TRACES: &[&str] =
+    &["file-history", "tasks", "uploads", "image-cache", "dev-mods", "session-env", "debug"];
+const IN_SLOT: &str = "traces";
+
+/// The files and folders of session `id` in Claude Code's folder `claude`,
+/// each with its place below that.
+fn traces(claude: &Path, id: &str) -> Vec<(PathBuf, PathBuf)> {
+    // The ID is a file's name: nothing that leads elsewhere.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Vec::new();
+    }
+    let place = |top: &&str| {
+        let name = if **top == *"debug" { format!("{}.txt", id) } else { id.to_string() };
+        Path::new(top).join(name)
+    };
+    let places = TRACES.iter().map(place).map(|place| (claude.join(&place), place));
+    places.filter(|(path, _)| fs::symlink_metadata(path).is_ok()).collect()
+}
+
+/// Move what else there is of session `id` into the trash folder `slot`, or
+/// remove it for good. What won't go stays where it is.
+pub fn remove_traces(claude: &Path, id: &str, slot: Option<&Path>) {
+    for (path, place) in traces(claude, id) {
+        let Some(slot) = slot else {
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let _ = if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            continue;
+        };
+        let to = slot.join(IN_SLOT).join(place);
+        if to.parent().is_some_and(|dir| fs::create_dir_all(dir).is_ok()) {
+            let _ = move_path(&path, &to);
+        }
+    }
+}
+
+/// Put back what `remove_traces` moved to `slot`.
+pub fn restore_traces(slot: &Path, claude: &Path) {
+    let kept = slot.join(IN_SLOT);
+    for top in TRACES {
+        let (from, to) = (kept.join(top), claude.join(top));
+        for entry in fs::read_dir(&from).into_iter().flatten().flatten() {
+            if fs::create_dir_all(&to).is_ok() {
+                put_back(&entry.path(), &to.join(entry.file_name()));
+            }
+        }
+        let _ = fs::remove_dir(&from);
+    }
+    // Once they're empty.
+    let _ = fs::remove_dir(&kept);
+    let _ = fs::remove_dir(slot);
 }
 
 /// Remove what was deleted over `KEEP_DAYS` ago.
@@ -351,6 +407,36 @@ mod tests {
         assert_eq!(read(&dir.path().join("abc/old.txt")), "old");
         assert_eq!(read(&dir.path().join("abc/both.txt")), "since");
         assert_eq!(read(&slot.join("abc/both.txt")), "before", "left in the trash, not deleted");
+    }
+
+    #[test]
+    fn everything_of_a_session_goes_and_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (claude, trash) = (dir.path().join("claude"), dir.path().join("trash"));
+        let files = ["file-history/abc/1@v1", "tasks/abc/1.json", "debug/abc.txt", "file-history/other/1@v1"];
+        for file in files {
+            fs::create_dir_all(claude.join(file).parent().unwrap()).unwrap();
+            fs::write(claude.join(file), file).unwrap();
+        }
+        let transcript = claude.join("projects/-p/abc.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let there = || files.map(|file| claude.join(file).exists());
+
+        fs::write(&transcript, "{}\n").unwrap();
+        let slot = move_to_trash(&transcript, &trash, "abc").unwrap();
+        remove_traces(&claude, "abc", Some(&slot));
+        assert_eq!(there(), [false, false, false, true]);
+        restore(&slot, &transcript).unwrap();
+        restore_traces(&slot, &claude);
+        assert_eq!(there(), [true; 4]);
+        assert!(!slot.exists(), "nothing left in the trash");
+
+        for id in ["", ".", "..", "../file-history", "a/b"] {
+            remove_traces(&claude, id, None);
+        }
+        assert_eq!(there(), [true; 4], "names that lead elsewhere are left alone");
+        remove_traces(&claude, "abc", None);
+        assert_eq!(there(), [false, false, false, true]);
     }
 
     #[test]

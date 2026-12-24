@@ -24,6 +24,8 @@ pub enum Filter {
     HasPr,
     /// Run without anyone at the keyboard (`is:headless`).
     Headless,
+    /// Claude Code deletes it soon (`is:expiring`).
+    Expiring,
     /// Last active at or after this Unix time.
     After(i64),
     /// Last active before this Unix time.
@@ -39,7 +41,7 @@ impl Filter {
         matches!(self, Filter::Headless | Filter::Open | Filter::Pinned)
     }
 
-    pub fn matches(&self, s: &SessionMeta, pinned: bool, open: bool) -> bool {
+    pub fn matches(&self, s: &SessionMeta, pinned: bool, open: bool, expiring: bool) -> bool {
         match self {
             Filter::Project(v) => s.project_lc.contains(v.as_str()),
             Filter::Branch(v) => s.branch_lc.contains(v.as_str()),
@@ -48,6 +50,7 @@ impl Filter {
             Filter::Open => open,
             Filter::HasPr => !s.prs.is_empty(),
             Filter::Headless => s.headless,
+            Filter::Expiring => expiring,
             Filter::After(t) => s.timestamp >= *t,
             Filter::Before(t) => s.timestamp < *t,
             Filter::On(day) => local_day(s.timestamp) == Some(*day),
@@ -131,6 +134,7 @@ fn classify(token: &str, now: i64) -> Token {
             "open" | "live" => Some(Filter::Open),
             "pr" => Some(Filter::HasPr),
             "headless" => Some(Filter::Headless),
+            "expiring" => Some(Filter::Expiring),
             _ => None,
         },
         "after" | "since" => moment(&v, now).map(Filter::After),
@@ -250,24 +254,25 @@ mod tests {
             ..Default::default()
         };
         let day = Date::constant(2026, 11, 10);
-        assert!(Filter::Project("we".into()).matches(&s, false, false));
-        assert!(Filter::Branch("feat".into()).matches(&s, false, false));
-        assert!(Filter::File("auth.rs".into()).matches(&s, false, false));
-        assert!(Filter::On(day).matches(&s, false, false));
-        assert!(!Filter::On(day.tomorrow().unwrap()).matches(&s, false, false));
-        assert!(Filter::After(at(2026, 11, 10, 0)).matches(&s, false, false));
-        assert!(!Filter::Before(at(2026, 11, 10, 0)).matches(&s, false, false));
-        assert!(Filter::Pinned.matches(&s, true, false));
-        assert!(!Filter::Open.matches(&s, true, false));
-        assert!(!Filter::HasPr.matches(&s, false, false));
-        assert!(!Filter::Headless.matches(&s, false, false));
+        assert!(Filter::Project("we".into()).matches(&s, false, false, false));
+        assert!(Filter::Branch("feat".into()).matches(&s, false, false, false));
+        assert!(Filter::File("auth.rs".into()).matches(&s, false, false, false));
+        assert!(Filter::On(day).matches(&s, false, false, false));
+        assert!(!Filter::On(day.tomorrow().unwrap()).matches(&s, false, false, false));
+        assert!(Filter::After(at(2026, 11, 10, 0)).matches(&s, false, false, false));
+        assert!(!Filter::Before(at(2026, 11, 10, 0)).matches(&s, false, false, false));
+        assert!(Filter::Pinned.matches(&s, true, false, false));
+        assert!(!Filter::Open.matches(&s, true, false, false));
+        assert!(Filter::Expiring.matches(&s, false, false, true));
+        assert!(!Filter::HasPr.matches(&s, false, false, false));
+        assert!(!Filter::Headless.matches(&s, false, false, false));
         s.headless = true;
-        assert!(Filter::Headless.matches(&s, false, false));
+        assert!(Filter::Headless.matches(&s, false, false, false));
         s.prs = vec![crate::parser::PrLink {
             repo: "r".into(),
             number: 1,
             url: "u".into(),
         }];
-        assert!(Filter::HasPr.matches(&s, false, false));
+        assert!(Filter::HasPr.matches(&s, false, false, false));
     }
 }
